@@ -96,13 +96,13 @@ if not exist "server_batch.py" (
 )
 call :prepare_config
 if errorlevel 1 exit /b 2
-if exist "%~dp0runtime\python.exe" goto bundled_python
 if exist "%~dp0.venv\Scripts\python.exe" goto venv_python
+if exist "%~dp0runtime\python.exe" goto bundled_python
 where py.exe >nul 2>&1
-if errorlevel 1 goto python_missing
-py -3.12 -c "import sys" >nul 2>&1
-if errorlevel 1 goto python_missing
-py -3.12 -X utf8 -B -u "server_batch.py" "config.toml" %1
+if errorlevel 1 goto system_python
+py -3 -c "import sys,tomllib; sys.exit(sys.version_info < (3,11))" >nul 2>&1
+if errorlevel 1 goto system_python
+py -3 -X utf8 -B -u "server_batch.py" "config.toml" %1
 exit /b %ERRORLEVEL%
 
 :bundled_python
@@ -113,7 +113,15 @@ exit /b %ERRORLEVEL%
 "%~dp0.venv\Scripts\python.exe" -X utf8 -B -u "server_batch.py" "config.toml" %1
 exit /b %ERRORLEVEL%
 
+:system_python
+where python.exe >nul 2>&1
+if errorlevel 1 goto python_missing
+python -c "import sys,tomllib; sys.exit(sys.version_info < (3,11))" >nul 2>&1
+if errorlevel 1 goto python_missing
+python -X utf8 -B -u "server_batch.py" "config.toml" %1
+exit /b %ERRORLEVEL%
+
 :python_missing
-echo ERROR: Python 3.12 was not found.
-echo Use the Windows server package with a bundled runtime, or prepare a local Python 3.12 .venv.
+echo ERROR: Python 3.11+ was not found. Python 3.12 is recommended.
+echo Use the Windows server package with a bundled runtime, or prepare a local .venv via setup_env.py server.
 exit /b 2

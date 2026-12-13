@@ -299,3 +299,20 @@ def resolve(
     if re.search(r'[<>:"/\\|?*\x00-\x1f]', stem) or stem.endswith((".", " ")):
         issues.append("结果名含有 Windows 文件名不允许的字符，请修改标签。")
     return Route(grid, model, pressure, secondary, variant, extra, folder, stem, tuple(issues), candidate_folders)
+
+
+def portable_route(case: Path, *, folder: Path | None = None, **labels) -> Route:
+    """Use a per-Case folder by default. Naming labels never block a solve."""
+    case = Path(case)
+    base = resolve(case, folder=case.parent, **labels)
+    destination = Path(folder).expanduser() if folder else case.parent / "Fluent_Results"
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", _case_stem(case)).strip(" .")
+    if not cleaned or re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", cleaned, re.I):
+        cleaned = "case-" + cleaned
+    extra = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(labels.get("extra") or "")).strip(" .")
+    if extra and extra.casefold() not in cleaned.casefold():
+        cleaned += "-" + extra
+    # The only inferred physics label retained is informational; solver setup
+    # verifies the actual Case and doesn't rely on a name on disk.
+    return Route(base.grid, base.model, base.pressure, base.secondary, base.variant, base.extra,
+                 destination, cleaned[:130], ())

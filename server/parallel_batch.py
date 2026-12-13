@@ -29,7 +29,7 @@ class _RunningJob:
     state: str | None = None
 
 
-def _worker(item: ParallelJob, sender: Connection, ui_mode: str | None) -> None:
+def _worker(item: ParallelJob, sender: Connection, ui_mode: str | None, fluent_path) -> None:
     """Run one independent solver and any requested postprocessing in its owner process."""
     state = None
 
@@ -53,7 +53,7 @@ def _worker(item: ParallelJob, sender: Connection, ui_mode: str | None) -> None:
         report(index, "post_warning" if failed else "post_saved",
                f"生成 {saved} 项，待检查 {failed} 项\n{folder}")
 
-    options = {"processors": item.processors}
+    options = {"processors": item.processors, "fluent_path": fluent_path}
     if ui_mode is not None:
         options["ui_mode"] = ui_mode
     try:
@@ -61,7 +61,7 @@ def _worker(item: ParallelJob, sender: Connection, ui_mode: str | None) -> None:
     except Exception as error:
         message = str(error) or type(error).__name__
         if state == "saved" and item.post.selected:
-            report(0, "post_warning", f"Case/Data 已保存，后处理未完成。{message}")
+            report(0, "post_warning", f"Data 已保存，后处理未完成。{message}")
         elif state in {"saved", "post_saved", "post_warning"}:
             report(-1, "info", f"结果已保留，关闭批跑会话时发生错误。{message}")
         elif state != "error":
@@ -95,9 +95,9 @@ def _validate_jobs(jobs: list[ParallelJob], core_budget: int, report: Report,
     return pending
 
 
-def _start(context, index: int, item: ParallelJob, ui_mode: str | None) -> _RunningJob:
+def _start(context, index: int, item: ParallelJob, ui_mode: str | None, fluent_path) -> _RunningJob:
     receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(target=_worker, args=(item, sender, ui_mode),
+    process = context.Process(target=_worker, args=(item, sender, ui_mode, fluent_path),
                               name=f"fluent-case-{index + 1}")
     try:
         process.start()
@@ -136,7 +136,7 @@ def _finish(index: int, running: _RunningJob, report: Report) -> str:
     state = running.state
     if state == "saved" and running.item.post.selected:
         state = "post_warning"
-        report(index, state, "Case/Data 已保存，工作进程结束前未确认后处理完成。")
+        report(index, state, "Data 已保存，工作进程结束前未确认后处理完成。")
     elif state is None:
         state = "error"
         report(index, state, f"工作进程结束前未确认完成（退出码 {exitcode}）。")
@@ -161,7 +161,7 @@ def _wait_for_workers(handles):
 
 def run_parallel(jobs: list[ParallelJob], report: Report, *, max_sessions: int,
                  core_budget: int, ui_mode: str | None = None,
-                 stop_on_error: bool = False) -> dict[int, str]:
+                 stop_on_error: bool = False, fluent_path=None) -> dict[int, str]:
     """Start jobs in list order within the configured session and core limits."""
     if not jobs:
         raise ValueError("队列中没有算例。")
@@ -187,7 +187,7 @@ def run_parallel(jobs: list[ParallelJob], report: Report, *, max_sessions: int,
                     break
                 pending.popleft()
                 try:
-                    active[index] = _start(context, index, item, ui_mode)
+                    active[index] = _start(context, index, item, ui_mode, fluent_path)
                 except Exception as error:
                     report(index, "error", f"启动工作进程失败。{error}")
                     results[index] = "error"

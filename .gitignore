@@ -30,3 +30,10 @@
 *.png
 .env
 .env.*
+**/Fluent_Results/
+**/*-run/
+*.out
+*.cxa
+*.hsf
+*.ppm
+*.mp4

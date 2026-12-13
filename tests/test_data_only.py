@@ -1,0 +1,204 @@
+import contextlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import tomllib
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"server"))
+from portable import find_fluent
+import solver_batch as sb
+from run_outputs import RunOutputs, read_run_manifest, verify_data, place_no_replace, _make_video
+from server_batch import _write_discovery, _load_outputs, _load_job
+from postprocess_batch import result_directory, process_saved_case, PostOptions
+from postprocess_extra import outlet_monitor_series
+
+class Setting:
+    def __init__(self,value,values=None,active=True):self.value=value;self.values=values;self.active=active
+    def is_active(self):return self.active
+    def get_state(self):return self.value
+    def set_state(self,v):self.value=v
+    def allowed_values(self):return self.values
+
+class Group(dict):
+    def is_active(self):return True
+    def get_object_names(self):return list(self)
+
+class FakeFluent:
+    def __init__(self, graph=True):
+        self.calls=[]
+        self.reports=Group()
+        for label,defs in [("fgm output",["co-lookup","mass-co-out"]),("heat",["t-out"])]:
+            self.reports[label]=NS(active=Setting(True),report_defs=Setting(defs),file_name=Setting("do-not-write.out"),
+                  frequency=Setting(2),frequency_of=Setting("iteration"),flow_frequency=Setting(1),
+                  write_instantaneous_values=Setting(True))
+        self.animations=Group()
+        if graph:
+            for label in ["Temperature frames","Other animation"]:
+                self.animations[label]=NS(storage_type=Setting("in-memory",["png-image","in-memory"]),
+                    storage_dir=Setting("."),append_filename=Setting(False),frequency=Setting(5),
+                    frequency_of=Setting("iteration",["iteration"]))
+        calc=NS(reporting_interval=Setting(5),iterate=self.iterate)
+        res=NS(options=NS(print=Setting(False)),equations=Group())
+        self.settings=NS(file=NS(
+            auto_save=NS(data_frequency=Setting(5)), read_case=lambda **kw:self.calls.append(("read_case",kw)),
+            read_data=lambda **kw:self.calls.append(("read_data",kw)),write_data=self.write_data,
+            write_case=lambda **kw: self.fail("write_case"),write_case_data=lambda **kw:self.fail("write_case_data"),
+            cff_files=Setting(False),async_optimize=Setting(True),
+            start_transcript=lambda file_name:setattr(self,"log",Path(file_name)),stop_transcript=lambda:None),
+            setup=NS(general=NS(solver=NS(time=Setting("steady")))),
+            solution=NS(calculation_activity=NS(case_modification=NS(is_active=lambda:True,enabled=Setting(False)),
+                                                 execute_commands=Group(),solution_animations=self.animations),
+                        monitor=NS(residual=res, report_files=self.reports, convergence_conditions=NS(is_active=lambda:False)),
+                        initialization=NS(hybrid_initialize=lambda:self.calls.append(("initialize",None))),
+                        run_calculation=calc))
+        self.application_runtime=NS(is_solution_data_available=lambda:True)
+    def fail(self,name): raise AssertionError(name+" was called")
+    def chdir(self,path): self.calls.append(("chdir",path))
+    def write_data(self,file_name):
+        import h5py
+        self.calls.append(("write_data",file_name))
+        with h5py.File(file_name,"x") as h:h.create_group("results").create_dataset("co",data=[1e-4])
+    def iterate(self,iter_count):
+        self.calls.append(("iterate",iter_count))
+        self.log.write_text("iter continuity k time/iter\n"+
+            "\n".join(f"{j} 1e-03 1e-03 00:00:01 {iter_count-j}" for j in range(1,iter_count+1)),encoding="utf-8")
+        for report in self.reports.values():
+            path=Path(report.file_name.get_state())
+            assert self.log.parent == path.parent
+            names=report.report_defs.get_state()
+            path.write_text('"Iteration" '+" ".join('"'+x+'"' for x in names)+"\n"+
+                          "\n".join(str(j)+" "+" ".join(["1e-06"]*len(names)) for j in range(1,iter_count+1)),encoding="utf-8")
+        for anim in self.animations.values():
+            folder=Path(anim.storage_dir.get_state())
+            assert folder.parent == self.log.parent/"animations"
+            (folder/"frame_0001.png").write_bytes(b"synthetic frame payload")
+            (folder/"frame_0002.png").write_bytes(b"synthetic frame payload")
+            (folder/"index.cxa").write_text("synthetic native index",encoding="utf-8")
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        self.work=tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.directory=Path(self.work.name)
+        self.case=self.directory/"original.cas.h5"
+        self.case.write_bytes(b"arbitrary original case bytes; not opened by simulator")
+        self.stage=self.directory/"staged";self.stage.mkdir()
+        self.setup=sb.CaseSetup(3,"double",False,None)
+
+    def test_data_reports_and_native_frames_without_case_resave(self):
+        original=self.case.read_bytes()
+        solver=FakeFluent()
+        out=RunOutputs(animations=True,animation_names=("Temperature frames",),
+                       monitor_names=("co-lookup",),transcript=True,video=False,animation_every=2)
+        branch=self.directory/"archive";branch.mkdir()
+        job=sb.BatchJob(self.case,None,3,branch,"batch-result","",outputs=out)
+        status=sb._run_one(solver,job,self.setup,self.stage,lambda *a:None,0,"242")
+        data=branch/"batch-result.dat.h5"; run=branch/"batch-result-run"
+        self.assertEqual(status,[])
+        verify_data(data)
+        self.assertEqual(self.case.read_bytes(),original)
+        self.assertEqual(list(branch.glob("*.cas*")),[])
+        self.assertEqual(len(list((run/"monitors").glob("*.out"))),1)
+        manifest=json.loads((run/"run.json").read_text())
+        self.assertEqual(manifest["solver"]["release"],"242")
+        self.assertEqual(manifest["animations"][0]["frame_count"],2)
+        self.assertTrue((run/"animations"/"sequence-001"/"index.cxa").is_file())
+        self.assertTrue((run/"solve.trn").is_file())
+        self.assertEqual(read_run_manifest(run/"run.json"),(self.case,data))
+        self.assertEqual(list(solver.animations),["Temperature frames"])
+        self.assertEqual(solver.animations["Temperature frames"].frequency.get_state(),2)
+        self.assertEqual(solver.animations["Temperature frames"].storage_type.get_state(),"png-image")
+        relocated=self.directory/"moved-original.cas.h5"
+        self.case.rename(relocated)
+        with self.assertRaises(FileNotFoundError):
+            read_run_manifest(run/"run.json")
+        self.assertEqual(read_run_manifest(run/"run.json",case_override=relocated),(relocated,data))
+        relocated.write_bytes(b"x"*len(original))  # Same size, wrong Case.
+        with self.assertRaises(FileNotFoundError):
+            read_run_manifest(run/"run.json",case_override=relocated)
+
+    def test_default_no_animation_and_no_monitor_when_off(self):
+        fs=FakeFluent()
+        job=sb.BatchJob(self.case,None,2,self.directory,"run2","",
+                        outputs=RunOutputs(monitors=False,animations=False))
+        self.assertEqual(sb._run_one(fs,job,self.setup,self.stage,lambda *a:None,0),[])
+        folder=self.directory/"run2-run"
+        self.assertEqual(list(folder.iterdir()),[folder/"run.json"])
+        self.assertFalse(fs.animations)
+        self.assertEqual(fs.settings.file.auto_save.data_frequency.get_state(),5)
+        self.assertTrue((self.directory/"run2.dat.h5").is_file())
+        cp=self.directory/"other.dat.h5";cp.write_text("new")
+        with self.assertRaises(FileExistsError):place_no_replace(cp,self.directory/"run2.dat.h5")
+        with self.assertRaises(FileExistsError):sb._check_inputs([job])
+
+    def test_animation_not_configured_warning_data_saved(self):
+        job=sb.BatchJob(self.case,None,2,self.directory,"run3","",outputs=RunOutputs(animations=True))
+        dr=sb._run_one(FakeFluent(graph=False),job,self.setup,self.stage,lambda *a:None,0)
+        self.assertTrue(any("未设置 Solution Animation" in k for k in dr))
+        self.assertTrue((self.directory/"run3.dat.h5").is_file())
+
+    def test_real_ffmpeg_and_frame_order(self):
+        if not shutil.which("ffmpeg"):self.skipTest("FFmpeg optional")
+        from PIL import Image
+        for i in (1,2):
+            Image.new("RGB",(19,17),(100*i,0,20)).save(self.stage/f"frame-{i}.png")
+        self.assertIsNone(_make_video(self.stage,12))
+        self.assertTrue((self.stage/"preview.mp4").stat().st_size>0)
+
+    def test_batch_discovery_and_outputs_config(self):
+        conf=self.directory/"config.toml"
+        ignored=self.directory/"Fluent_Results"
+        ignored.mkdir()
+        (ignored/"old-export.cas.h5").touch()
+        self.assertEqual(_write_discovery(self.directory,conf),0)
+        parsed=tomllib.loads(conf.read_text(encoding="utf-8"))
+        self.assertEqual(len(parsed["jobs"]),1)
+        with self.assertRaises(FileExistsError):_write_discovery(self.directory,conf)
+        options=_load_outputs({"monitors":True,"animation_names":["One"],"animations":True})
+        self.assertEqual(options.animation_names,("One",))
+        with self.assertRaises(ValueError):_load_outputs({"animation_every":-1})
+        job=_load_job(parsed["jobs"][0],self.directory,set()).job
+        self.assertEqual(job.folder,self.directory/"Fluent_Results")
+        self.assertEqual(job.stem,"original-iter500")
+
+    def test_cross_machine_discovery(self):
+        install=self.directory/"v242"
+        exe=install/"fluent"/("ntbin/win64/fluent.exe" if os.name=="nt" else "bin/fluent")
+        exe.parent.mkdir(parents=True);exe.write_bytes(b"no execution");exe.chmod(0o755)
+        self.assertEqual(find_fluent(env={"AWP_ROOT242":str(install),"PATH":""}).executable,exe)
+        self.assertEqual(find_fluent(explicit=install,env={"PATH":""}).release,"242")
+
+    def test_multi_report_does_not_merge_same_channel_labels(self):
+        (self.stage/"report-001.out").write_text('("Iteration" "co")\n1 2.5D-04\n')
+        (self.stage/"report-002.out").write_text('("Iteration" "co")\n1 1.5e-05\n')
+        h=outlet_monitor_series(self.stage/"solve.trn")
+        self.assertEqual(len(h),2)
+        self.assertEqual({d[1] for d in h.values()},{2.5e-4,1.5e-5})
+
+    def test_only_post_can_reuse_stored_reports_without_transcript(self):
+        job=sb.BatchJob(self.case,None,2,self.directory,"post-run","",outputs=RunOutputs(transcript=False))
+        sb._run_one(FakeFluent(graph=False),job,self.setup,self.stage,lambda *a:None,0)
+        data=self.directory/"post-run.dat.h5"
+        folder,saved,failed=process_saved_case(None,self.case,data,PostOptions(selected=frozenset({"monitor_csv"})),
+                                               None,lambda *a:None)
+        self.assertEqual(result_directory(self.case,data),self.directory/"post-run-post")
+        self.assertEqual((saved,failed),(1,0))
+        self.assertTrue((folder/"outlet_monitor_history.csv").is_file())
+
+    def test_adaptive_or_custom_execute_commands_rejected(self):
+        from ansys.fluent.core.filereader import case_file
+        for rp in ({"adapt/dynamic?":True},{"monitor/commands":[["x",1,"Iteration","/file/write-case elsewhere"]]}):
+            with patch.object(case_file,"CaseFile",return_value=NS(rp_vars=lambda:rp)),self.assertRaises(ValueError):
+                sb._case_setup(sb.BatchJob(self.case,None,2,self.directory,"verify",""))
+
+
+if __name__=="__main__":
+    unittest.main()

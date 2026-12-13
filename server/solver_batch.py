@@ -1,6 +1,7 @@
 """Run a queue in a dedicated local Fluent solver."""
 
 from contextlib import ExitStack, contextmanager
+from shutil import rmtree
 from dataclasses import dataclass
 from math import isclose
 import os
@@ -9,6 +10,10 @@ import re
 from tempfile import TemporaryDirectory, mkdtemp
 from time import sleep
 from typing import Callable
+
+from portable import available_cpus, find_fluent
+from run_outputs import (RunOutputs, fingerprint, place_no_replace, prepare_animations,
+                         prepare_report_files, publish_run, verify_data)
 
 
 @dataclass(frozen=True)
@@ -21,6 +26,7 @@ class BatchJob:
     model: str
     post_only: bool = False
     pdf_table: Path | None = None
+    outputs: RunOutputs = RunOutputs()
 
 
 @dataclass(frozen=True)
@@ -40,7 +46,14 @@ def _case_setup(job: BatchJob) -> CaseSetup:
     case = CaseFile(job.case)
     variables = case.rp_vars()
     if not job.post_only and variables.get("rp-unsteady?") is True:
-        raise ValueError("这是瞬态 Case。批处理的固定迭代数用于稳态 Case。")
+        raise ValueError("这是瞬态 Case。此版的定步数批跑只运行稳态固定网格，瞬态已有解可仅后处理。")
+    if not job.post_only:
+        if any(variables.get(k) is True for k in ("adapt/dynamic?", "dynamic-mesh?", "dynamesh?", "rp-dynamic-mesh?")):
+            raise ValueError("Case 启用了动态网格或自动自适应。原网格不能保证与最终 Data 配对，暂不运行。")
+        commands = variables.get("monitor/commands") or ()
+        if any(not isinstance(c, (tuple, list)) or len(c) < 4
+               or str(c[3]).strip(' "').strip() not in {"", "(cx-next-event)"} for c in commands):
+            raise ValueError("Case 含自定义 Execute Commands。请先核对其中的保存或网格操作；Data-only 模式不会自动运行这些命令。")
     # Confirmed against local 24.2 FGM, NPC and PPC cases. A named FGM
     # case with inconsistent saved physics is an error, not a guess.
     fgm = (
@@ -79,7 +92,8 @@ def _case_setup(job: BatchJob) -> CaseSetup:
 
 
 def _result_paths(job: BatchJob) -> tuple[Path, Path]:
-    return job.folder / f"{job.stem}.cas.h5", job.folder / f"{job.stem}.dat.h5"
+    """New output Data and its companion run folder; never an output Case."""
+    return job.folder / f"{job.stem}.dat.h5", job.folder / f"{job.stem}-run"
 
 
 def _check_inputs(jobs: list[BatchJob]) -> None:
@@ -99,11 +113,13 @@ def _check_inputs(jobs: list[BatchJob]) -> None:
             continue
         if type(job.iterations) is not int or job.iterations < 1:
             raise ValueError(f"{job.case.name} 的迭代数必须是正整数。")
-        if not job.stem or Path(job.stem).name != job.stem:
+        if (not job.stem or Path(job.stem).name != job.stem or job.stem.endswith((".", " "))
+                or re.search(r'[<>:"/\\|?*\x00-\x1f]', job.stem)
+                or re.fullmatch(r"(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", job.stem, re.I)):
             raise ValueError(f"结果名不能包含目录：{job.stem}")
         for target in _result_paths(job):
             key = os.path.normcase(str(target.resolve()))
-            if key in seen or target.exists():
+            if key in seen or target.exists() or target.is_symlink():
                 raise FileExistsError(f"结果已存在或与队列中另一项重名：{target}")
             seen.add(key)
 
@@ -164,13 +180,21 @@ def _prepare_fixed_iterations(solver, stack: ExitStack, work: Path) -> None:
     if conditions.is_active():
         for name in conditions.convergence_reports.get_object_names():
             _change_for_run(stack, conditions.convergence_reports[name].active, False)
-    # Batch output paths are managed by the tool. Keep native report
-    # monitoring but direct any generated files away from the original case.
-    _change_for_run(stack, settings.file.auto_save.data_frequency, 0)
-    for index, name in enumerate(monitor.report_files.get_object_names(), 1):
-        report = monitor.report_files[name]
-        if report.active.is_active() and report.active.get_state():
-            _change_for_run(stack, report.file_name, (work / f"report-{index}.out").as_posix())
+    # Fluent writes automatic Case files on data autosaves. Disable that
+    # trigger inside the new session; never modify the Case on disk.
+    save = settings.file.auto_save
+    if save.data_frequency.is_active():
+        _change_for_run(stack, save.data_frequency, 0)
+    activity = settings.solution.calculation_activity
+    modification = activity.case_modification
+    if modification.is_active() and modification.enabled.is_active() and modification.enabled.get_state():
+        raise RuntimeError("Case 启用了自动修改/初始化策略，无法保证保存的 Data 对应原 Case。")
+    commands = activity.execute_commands
+    if callable(getattr(commands, "get_object_names", None)):
+        for name in commands.get_object_names():
+            entry = commands[name]
+            if entry.enable.is_active() and entry.enable.get_state():
+                raise RuntimeError(f"已启用 Execute Command：{name}。请先检查设置；程序不会自动修改其行为。")
 
 
 def _completed_iterations(transcript: Path, requested: int) -> int:
@@ -198,43 +222,6 @@ def _completed_iterations(transcript: Path, requested: int) -> int:
     return 0
 
 
-def _publish_pair(staged: tuple[Path, Path], targets: tuple[Path, Path]) -> None:
-    import h5py
-
-    for path, group in zip(staged, ("meshes", "results")):
-        if not path.is_file() or not h5py.is_hdf5(path):
-            raise RuntimeError(f"Fluent 未写出可读取的 HDF5 文件：{path.name}")
-        with h5py.File(path, "r") as file:
-            if group not in file or "settings" not in file:
-                raise RuntimeError(f"HDF5 文件缺少必要数据：{path.name}")
-
-    def move(source: Path, dest: Path) -> None:
-        if os.name == "nt":
-            # Windows rename fails atomically when dest exists.
-            source.rename(dest)
-        else:
-            os.link(source, dest)
-            source.unlink()
-
-    staged_case, staged_data = staged
-    final_case, final_data = targets
-    move(staged_data, final_data)
-    try:
-        move(staged_case, final_case)
-    except BaseException:
-        move(final_data, staged_data)
-        raise
-
-
-def _verify_saved_pdf(staged_case: Path, result_folder: Path, expected: Path) -> None:
-    from ansys.fluent.core.filereader.case_file import CaseFile
-
-    reference = str(CaseFile(staged_case).rp_vars().get("pdf/filename", "")).strip('"')
-    saved_table = result_folder / reference
-    if not reference or not saved_table.is_file() or not saved_table.samefile(expected):
-        raise RuntimeError(f"结果 Case 的 PDF 表引用无法回指原表：{reference!r}。已保留临时结果。")
-
-
 def _read_case(solver, job: BatchJob, setup: CaseSetup) -> None:
     settings = solver.settings
     solver.chdir(job.case.parent.as_posix())
@@ -244,8 +231,11 @@ def _read_case(solver, job: BatchJob, setup: CaseSetup) -> None:
     settings.file.read_case(**read_args)
 
 
-def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index: int) -> None:
+def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index: int,
+             release: str | None = None) -> list[str]:
     settings = solver.settings
+    original = fingerprint(job.case, hash_file=True)
+    initial_data = fingerprint(job.data) if job.data is not None else None
     _read_case(solver, job, setup)
     solver.chdir(stage.as_posix())
 
@@ -255,6 +245,8 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
 
     with ExitStack() as changes:
         _prepare_fixed_iterations(solver, changes, stage)
+        monitors, monitor_warnings = prepare_report_files(settings, stage, job.outputs)
+        animations, animation_warnings = prepare_animations(settings, stage, job.outputs)
         if job.data is not None:
             settings.file.read_data(file_name=job.data.as_posix())
             report(index, "running", f"续算 {job.data.name}")
@@ -277,19 +269,25 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
         if actual != job.iterations:
             raise RuntimeError(f"实际推进 {actual} 步，计划 {job.iterations} 步。")
 
-    targets = _result_paths(job)
-    staged = tuple(stage / target.name for target in targets)
+    target, _run_folder = _result_paths(job)
+    if fingerprint(job.case) != {k:v for k,v in original.items() if k!="sha256"}:
+        raise RuntimeError("原 Case 在计算期间被改动；为避免错配，结果未发布。")
+    staged_data = stage / target.name
     settings.file.cff_files.set_state(True)
     if settings.file.async_optimize.is_active():
         settings.file.async_optimize.set_state(False)
-    if setup.pdf is not None:
-        # Use the already loaded table. Save an absolute reference so the
-        # result remains readable when archived in a different directory.
-        solver.rp_vars("pdf/filename", setup.pdf.as_posix())
-    settings.file.write_case_data(file_name=staged[0].as_posix())
-    if setup.pdf is not None:
-        _verify_saved_pdf(staged[0], job.folder, setup.pdf)
-    _publish_pair(staged, targets)
+    settings.file.write_data(file_name=staged_data.as_posix())
+    verify_data(staged_data)
+    place_no_replace(staged_data, target)
+    warnings = [*monitor_warnings, *animation_warnings]
+    try:
+        publish_run(job, target, stage, monitors, animations, warnings, input_case=original,
+                    input_data=initial_data, pdf=setup.pdf, iteration_count=actual,
+                    solver_info={"release":release,"dimension":setup.dimension,"precision":setup.precision,"mesh":"fixed"})
+    except (OSError, RuntimeError, ValueError) as exc:
+        warnings.append(f"Data 已写出，但附加输出未完整归档：{exc}；临时目录：{stage}")
+        return warnings
+    return warnings
 
 
 AfterSave = Callable[[int, object, Path, Path, Path | None], None]
@@ -315,7 +313,8 @@ def _startup_workspace(report: Report):
 
 
 def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
-              after_save: AfterSave | None = None, ui_mode: str | None = None) -> None:
+              after_save: AfterSave | None = None, ui_mode: str | None = None,
+              fluent_path: Path | str | None = None) -> None:
     """Validate then run each steady case in queue order."""
     import ansys.fluent.core as pyfluent
 
@@ -324,9 +323,11 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
         raise ValueError("仅后处理任务需要选择至少一个输出模块。")
     if type(processors) is not int or processors < 1:
         raise ValueError("求解核心数必须是正整数。")
-    launch_ui = ui_mode or ("hidden_gui" if os.name == "nt" else "no_gui_or_graphics")
-    version = pyfluent.FluentVersion.get_latest_installed()
-    version.get_fluent_exe_path()
+    limit = available_cpus()
+    if processors > limit:
+        raise ValueError(f"配置了 {processors} 核，但本进程最多可用 {limit} 核。")
+    install = find_fluent(fluent_path)
+    report(-1, "info", f"Fluent：{install.executable}（{install.source}）")
     report(-1, "info", f"检查 {len(jobs)} 个 Case 的稳态设置与外部文件")
     setups = []
     for index, job in enumerate(jobs):
@@ -342,15 +343,22 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
             previous = None
             for index, (job, setup) in enumerate(zip(jobs, setups)):
                 stage = None
+                issues = []
                 try:
-                    kind = (setup.dimension, setup.precision)
+                    # -g disables graphics. Animation needs a graphics-capable
+                    # session; in Linux use -gu, or configure a suitable display.
+                    emit_animation = bool(job.outputs.animations and not job.post_only)
+                    launch_ui = ui_mode or ("hidden_gui" if os.name == "nt" else "no_gui_or_graphics")
+                    if emit_animation and launch_ui in {"no_gui_or_graphics", "no_graphics"}:
+                        launch_ui = "hidden_gui" if os.name == "nt" else "no_gui"
+                    kind = (setup.dimension, setup.precision, launch_ui)
                     if solver is None or previous != kind:
                         solver = None
                         previous = None
                         session.close()
-                        report(-1, "info", f"启动独立 Fluent {version.value}（{setup.dimension}D / {setup.precision}，{processors} 核）")
+                        report(-1, "info", f"启动独立 Fluent {install.release or '（自选路径）'}（{setup.dimension}D / {setup.precision}，{processors} 核，{launch_ui}）")
                         solver = pyfluent.launch_fluent(
-                            product_version=version,
+                            fluent_path=install.executable,
                             mode="solver",
                             dimension=setup.dimension,
                             precision=setup.precision,
@@ -372,13 +380,15 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                         case_out, data_out = job.case, job.data
                     else:
                         job.folder.mkdir(parents=True, exist_ok=True)
-                        if any(path.exists() for path in _result_paths(job)):
+                        if any(path.exists() or path.is_symlink() for path in _result_paths(job)):
                             raise FileExistsError(f"结果已存在：{job.folder / job.stem}")
                         stage = Path(mkdtemp(prefix=".fluent-batch-", dir=job.folder))
                         report(index, "running", f"读取 {job.case.name}")
-                        _run_one(solver, job, setup, stage, report, index)
-                        case_out, data_out = _result_paths(job)
-                        report(index, "saved", str(case_out))
+                        issues = _run_one(solver, job, setup, stage, report, index, install.release)
+                        case_out, data_out = job.case, _result_paths(job)[0]
+                        report(index, "saved", str(data_out))
+                        if issues:
+                            report(index, "artifact_warning", "；".join(issues))
                 except Exception as exc:
                     if job.post_only:
                         report(index, "post_warning", f"已保存的解读入失败：{exc}")
@@ -390,17 +400,14 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                     try:
                         after_save(index, solver, case_out, data_out, stage / "solve.trn" if stage else None)
                     except Exception as exc:
-                        report(index, "post_warning", f"Case/Data 已保存，后处理未完成：{exc}")
+                        report(index, "post_warning", f"Data 已保存，后处理未完成：{exc}")
                 try:
                     solver.chdir(Path(startup).as_posix())
                     if stage is None:
                         continue
-                    (stage / "solve.trn").unlink(missing_ok=True)
-                    for path in stage.glob("normalized-progress-initial-*.txt"):
-                        path.unlink()
-                    for path in stage.glob("report-*.out"):
-                        path.unlink()
-                    if not any(stage.iterdir()):
-                        stage.rmdir()
+                    if issues and not _result_paths(job)[1].joinpath("run.json").is_file():
+                        # Preserve diagnostics for partial output publication.
+                        continue
+                    rmtree(stage)
                 except Exception as exc:
                     report(-1, "info", f"结果已保存，临时目录清理未完成：{exc}")

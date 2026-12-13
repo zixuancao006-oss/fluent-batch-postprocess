@@ -1,24 +1,35 @@
 # Fluent 批处理与后处理
 
-同一项目的桌面版和服务器版源码快照，不包含 ANSYS 软件、许可证、算例、流场、实验或生成结果。
+给准备好的 Fluent 算例排队求解并集中保存选定结果。本版默认**仅写新的 `.dat.h5` 和结果清单**，有已启用的 Report File 时也保留原始监控。原始 Case 不改动、不复制；默认不导出动画和完整求解日志。
 
-| 目录 | 入口 | 用途 |
-| --- | --- | --- |
-| `desktop/` | `Start.cmd` / `fluent_batch.py` | Windows 图形界面，顺序批跑、归档并可选择已有 Case/Data 后处理 |
-| `server/` | `server_batch.py` / `Start_Server.cmd` | Windows/Linux 单节点、无界面批跑，支持会话数和核心预算 |
+| 场景 | 入口 |
+| --- | --- |
+| Windows 桌面操作 | [桌面版说明](desktop/使用说明.md)，双击 `desktop/Start.cmd` |
+| Linux 桌面操作 | [桌面版说明](desktop/使用说明.md)，使用 Tk 图形界面 |
+| Windows 服务器或 Linux 单节点 | [服务器版说明](server/服务器版使用说明.md)，使用 TOML |
 
-需要 Python 3.12、对应 `requirements.txt` 中的依赖及合法可用的 Fluent 安装和许可证。原方案以 Fluent 2024 R2 为基准。桌面版还需要 Tkinter。先用各目录的使用说明核对本机环境，服务器版请从 `config.example.toml` 复制自己的 `config.toml`，填入数据路径并运行 `python server_batch.py config.toml --check`；不要把实用配置提交。
+## 首次启动
 
-桌面版通过环境变量 `FLUENT_CASE_DATA_ROOT` 指定自己的归档目录；不设置时使用 `desktop/case_data/`，也可从界面选择目录。这是源码快照里的可移植默认值，没有修改原始工作目录。若算例引用 FGM/PDF 查表，请使用该算例的原始配套表并核对实际加载的路径；原表不随源码归档。
+需安装并授权 Ansys Fluent，以及 Python 3.11 或更新版本（推荐 3.12）。从项目根目录运行 `py -3 setup_env.py desktop`（Windows）或 `python3 setup_env.py desktop`（Linux）；部署服务器版时将 `desktop` 换为 `server`。工具自动找本机 Fluent，也可手动指定程序或设置 `FLUENT_EXE`。不用复制旧电脑的虚拟环境。动画转换 MP4 需要系统 PATH 上的 FFmpeg；保存原生动画文件不需要 FFmpeg。
 
-## 后处理输入
+## 算完后怎么打开？
 
-- 已有解后处理选择对应的 `.cas.h5` 与 `.dat.h5`，并核对边界面名称、中心轴和外壁采样位置。默认坐标适用于原方案同类几何，不保证适合其他装置。
-- 外壁实测 CSV 至少需要 `z_mm`（严格递增）与 `T_mean_C` 两列。
-- 出口实验 JSON 的顶层键是 `ranges`，各项是对应变量的有限数值区间 `[最小值, 最大值]`；先从后处理导出的量名和单位核对，再填写参考范围。实验对比总图需要两种参考文件；纯模拟后处理可不填。
-- 只将经过授权的配套试验数据放入本机，不要提交原始测量、私人路径、日志或结果。
-- 稳态迭代不能当物理时间；出口 CO 等结果比较前要核对取样面、权重和干湿基。
+默认在原始 Case 同级的 `Fluent_Results/` 生成：
 
-## 归档说明
+```text
+Fluent_Results/
+├── run-a-iter500.dat.h5
+└── run-a-iter500-run/
+    ├── run.json
+    ├── monitors/        # Case 中已启用且本次实际写出的 Report Files
+    ├── animations/      # 选择保存且本次实际生成的 Fluent 动画
+    └── solver.trn       # 选择保留完整求解日志时
+```
 
-本归档只做了 Python 语法和示例 TOML 解析检查，没有启动 Fluent、消耗许可证或重新求解。源码与配置模板不代表新环境已通过运行验证。
+桌面版点「打开结果清单」选择 `run.json`，自动找到原 Case 并验证指纹，再配上 Data。如移到另一台电脑，保留相对目录结构，或在界面中选择移过去的**同一个** Case。也可直接在 Fluent 依次 **File → Read → Case**（原始 Case）、**File → Read → Data**（本次结果）。外置的 FGM/PDF 表应一同保存。若 Case 只设了 Report Plot，或没有预设 Solution Animation，最终 Data 不能补出历史监控或动画。
+
+仅支持固定网格、稳态的 Data-only 求解；已有定常或瞬态 CFF Case/Data 可根据其本身设置做仅后处理。脚本不会忽略动态网格、自动网格调整或自定义执行命令再继续求解。若使用自定义 Fluent release、许可、图形驱动或 Linux 集群模块，建议先在目标机用一个短算例检查输出。
+
+## 验证
+
+安装依赖后，在项目根目录执行 `python -m unittest discover -s tests -v`。测试模拟 Fluent 会话，覆盖 Data-only、原文件保护、结果重开、监控匹配、跨机发现和队列。安装 FFmpeg 时也验证真实的 MP4 转换；测试不代替带许可证的 Fluent 求解。

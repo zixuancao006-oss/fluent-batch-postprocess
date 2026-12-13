@@ -8,15 +8,14 @@ import re
 SPECS = (
     ("centerline_csv", "中心轴温度数据", "x=y=0，z=35–270 mm，按 FGM 模拟分析的网格口径采样。", "data"),
     ("history_csv", "残差历史数据", "导出本次 Fluent 实际打印的残差随迭代变化。", "data"),
-    ("monitor_csv", "出口监测历史数据", "导出本次启用的出口报告，连续末 100 步可计算均值和范围。", "data"),
+    ("monitor_csv", "出口监测历史数据", "导出本次启用的 Report File 原生监控，连续末 100 步可计算均值和范围。", "data"),
     ("centerline_plot", "中心轴温度曲线", "静温沿中心轴变化，输出 PNG 和 PDF。", "figure"),
     ("history_plot", "残差收敛曲线", "使用对数纵轴绘制本次原生残差历史。", "figure"),
     ("monitor_plot", "出口监测历史图", "逐项绘制温度、O₂、CO、流量等已启用的原生报告。", "figure"),
 )
 
 LOG_MODULES = frozenset({"history_csv", "history_plot", "monitor_csv", "monitor_plot"})
-OUTLET_MONITORS = {"mass-t-out", "t-out", "mass-o2-out", "mass-co-out", "mdot-out"}
-FLOAT = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?", re.I)
+FLOAT = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[ed][-+]?\d+)?", re.I)
 
 
 def residual_rows(transcript: Path | None) -> tuple[list[str], list[tuple]]:
@@ -40,7 +39,7 @@ def residual_rows(transcript: Path | None) -> tuple[list[str], list[tuple]]:
                     and all(FLOAT.fullmatch(token) for token in parts[1:-2])
                     and re.fullmatch(r"\d+:\d+:\d+", parts[-2]) and parts[-1].isdecimal()):
                 number = int(parts[0])
-                rows[number] = (number, *(float(token) for token in parts[1:-2]))
+                rows[number] = (number, *(float(re.sub("[dD]","e",token)) for token in parts[1:-2]))
     if not rows:
         raise ValueError("Fluent transcript 中没有可识别的残差行。")
     return ["iteration", *columns], [rows[index] for index in sorted(rows)]
@@ -50,22 +49,30 @@ def outlet_monitor_series(transcript: Path | None) -> dict[str, dict[int, float]
     if transcript is None:
         raise ValueError("没有本次批跑保留的出口报告文件。")
     history: dict[str, dict[int, float]] = {}
+    raw = []
     for file in sorted(transcript.parent.glob("report-*.out")):
-        with file.open(encoding="utf-8", errors="replace") as stream:
+        with file.open(encoding="utf-8-sig", errors="replace") as stream:
+            header = None
+            local = {}
             for line in stream:
-                header = re.findall(r'"([^"\n]+)"', line)
-                if header and header[0].lower() == "iteration" and len(header) > 1:
-                    break
-            else:
-                continue
-            selected = [(i, name) for i, name in enumerate(header) if name.lower() in OUTLET_MONITORS]
-            for line in stream:
-                parts = line.split()
-                if len(parts) != len(header) or not parts[0].isdecimal():
+                quoted = re.findall(r'"([^"\n]+)"',line)
+                if quoted and quoted[0].strip().lower()=="iteration" and len(quoted)>1:
+                    # Fluent emits both a plain and a parenthesized heading.
+                    header = [name.strip() for name in quoted]
                     continue
-                for position, name in selected:
-                    if FLOAT.fullmatch(parts[position]):
-                        history.setdefault(name, {})[int(parts[0])] = float(parts[position])
+                parts = line.split()
+                if not header or len(parts)!=len(header) or not parts[0].isdecimal():
+                    continue
+                for slot,name in enumerate(header[1:],1):
+                    if FLOAT.fullmatch(parts[slot]):
+                        local.setdefault((slot,name),{})[int(parts[0])] = float(re.sub("[dD]","e",parts[slot]))
+            raw.extend((file.name,slot,name,values) for (slot,name),values in local.items())
+    counts = {}
+    for _,_,name,_ in raw:
+        counts[name] = counts.get(name,0)+1
+    for file,slot,name,values in raw:
+        label = name if counts[name]==1 else f"{name} [{file}:{slot}]"
+        history[label] = values
     if not history:
         raise ValueError("本次 Fluent 没有写出可用的出口监测报告。请在 Case 内启用相应 Report File。")
     return history

@@ -4,14 +4,17 @@ import hashlib
 import json
 import os
 import queue
+import re
 import threading
 import tkinter as tk
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from tkinter import filedialog, messagebox, ttk
 
-from queue_paths import Route, resolve
+from queue_paths import Route, portable_route
+from portable import available_cpus, discover_cases, find_fluent, open_folder, preferences_dir
+from run_outputs import MissingRunInput, RunOutputs, read_run_manifest
 from postprocess_batch import PostOptions, post_completed, process_saved_case, result_directory
 
 
@@ -33,6 +36,7 @@ class CaseRow:
     data: Path | None = None
     iterations: int | None = None
     folder: Path | None = None
+    pdf_table: Path | None = None
     grid: str = ""
     model: str = ""
     pressure: str = ""
@@ -43,9 +47,9 @@ class CaseRow:
     state: str = ""
     message: str = ""
 
-    def refresh_route(self) -> None:
-        self.route = resolve(
-            self.case, folder=self.folder,
+    def refresh_route(self, output_root: Path | None = None) -> None:
+        self.route = portable_route(
+            self.case, folder=self.folder or output_root,
             **{field: getattr(self, field) for field in SETTINGS},
         )
 
@@ -69,14 +73,14 @@ class CompletionLog:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
 
-    def marker(self, case_out: Path) -> Path:
-        key = hashlib.sha256(path_key(case_out).encode("utf-8")).hexdigest()
+    def marker(self, data_out: Path) -> Path:
+        key = hashlib.sha256(path_key(data_out).encode("utf-8")).hexdigest()
         return self.directory / f"{key}.json"
 
     def matches(self, case_out: Path, data_out: Path, signature: list) -> bool:
         try:
             expected = [signature, file_stamp(case_out), file_stamp(data_out)]
-            return json.loads(self.marker(case_out).read_text(encoding="utf-8")) == expected
+            return json.loads(self.marker(data_out).read_text(encoding="utf-8")) == expected
         except (OSError, ValueError):
             return False
 
@@ -87,7 +91,7 @@ class CompletionLog:
             temp_path = Path(handle.name)
         try:
             temp_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temp_path, self.marker(case_out))
+            os.replace(temp_path, self.marker(data_out))
         finally:
             temp_path.unlink(missing_ok=True)
 
@@ -113,7 +117,12 @@ class BatchWindow:
         self.refresh_id: str | None = None
         self.ready: list[ReadyRow] = []
         self.default_iterations = tk.StringVar(value="500")
-        self.processors = min(4, os.cpu_count() or 1)
+        self.processors = min(4, available_cpus())
+        self.output_options = RunOutputs()
+        self.fluent_path = None
+        self.output_root = None
+        self.preferences = preferences_dir() / "preferences.json"
+        self.read_preferences()
         self.post_options = PostOptions()
         self.post_summary = tk.StringVar(value="未勾选输出模块")
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
@@ -129,6 +138,92 @@ class BatchWindow:
         self.build_ui()
         self.default_iterations.trace_add("write", self.default_changed)
         root.after(120, self.handle_events)
+
+    def read_preferences(self) -> None:
+        try:
+            obj = json.loads(self.preferences.read_text(encoding="utf-8"))
+            self.fluent_path = Path(obj["fluent_path"]) if obj.get("fluent_path") else None
+            self.output_root = Path(obj["output_root"]) if obj.get("output_root") else None
+            out = obj.get("outputs", {})
+            out = {**out, **{key:tuple(out.get(key, ())) for key in ("monitor_names","animation_names")}}
+            self.output_options = RunOutputs(**out)
+            self.processors = max(1,min(available_cpus(),int(obj.get("processors",self.processors))))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def save_preferences(self) -> None:
+        try:
+            self.preferences.parent.mkdir(parents=True,exist_ok=True)
+            with NamedTemporaryFile("w",encoding="utf-8",dir=self.preferences.parent,delete=False) as handle:
+                json.dump({"fluent_path":str(self.fluent_path) if self.fluent_path else "",
+                           "output_root":str(self.output_root) if self.output_root else "",
+                           "outputs":asdict(self.output_options),"processors":self.processors},handle,ensure_ascii=False,indent=2)
+                tmp=Path(handle.name)
+            os.replace(tmp,self.preferences)
+        except (OSError, TypeError) as error:
+            self.notice.set(f"本次可运行，但无法记住设置：{error}")
+
+    def open_run_settings(self) -> None:
+        if self.running:
+            return
+        dialog=tk.Toplevel(self.root);dialog.title("运行与保存设置");dialog.transient(self.root);dialog.grab_set()
+        frame=ttk.Frame(dialog,padding=16);frame.pack(fill="both",expand=True);frame.columnconfigure(1,weight=1)
+        opt=self.output_options
+        path=tk.StringVar(value=str(self.fluent_path or "")); dest=tk.StringVar(value=str(self.output_root or ""))
+        monitors=tk.BooleanVar(value=opt.monitors); animations=tk.BooleanVar(value=opt.animations)
+        transcript=tk.BooleanVar(value=opt.transcript);video=tk.BooleanVar(value=opt.video)
+        mon_names=tk.StringVar(value="、".join(opt.monitor_names))
+        anim_names=tk.StringVar(value="、".join(opt.animation_names))
+        frequency=tk.StringVar(value=str(opt.animation_every));fps=tk.StringVar(value=str(opt.fps))
+        for i,label,var in [(0,"Fluent 程序或安装目录（空＝自动）",path),(1,"全局输出目录（空＝Case 同级）",dest),
+                            (4,"监控名称筛选（空＝全部已启用）",mon_names),(6,"动画名称筛选（空＝全部已定义）",anim_names),
+                            (7,"动画每隔多少迭代（0＝沿用 Case）",frequency),(8,"MP4 播放帧率",fps)]:
+            ttk.Label(frame,text=label).grid(row=i,column=0,sticky="w",pady=4)
+            ttk.Entry(frame,textvariable=var,width=43).grid(row=i,column=1,sticky="ew",padx=7)
+        def choose_exe():
+            chosen=filedialog.askopenfilename(parent=dialog,title="选择 fluent / fluent.exe")
+            if chosen:path.set(chosen)
+        def choose_dest():
+            chosen=filedialog.askdirectory(parent=dialog,title="选择全局结果目录")
+            if chosen:dest.set(chosen)
+        ttk.Button(frame,text="选择程序",command=choose_exe).grid(row=0,column=2)
+        ttk.Button(frame,text="选择目录",command=choose_dest).grid(row=1,column=2)
+        ttk.Label(frame,text="始终保存：独立 Data + run.json；不重写原 Case。").grid(row=2,column=0,columnspan=3,sticky="w",pady=7)
+        ttk.Checkbutton(frame,text="保存原生 Report File 监控",variable=monitors).grid(row=3,column=0,columnspan=3,sticky="w")
+        ttk.Checkbutton(frame,text="保存 Case 已定义的动画帧",variable=animations).grid(row=5,column=0,columnspan=3,sticky="w")
+        ttk.Checkbutton(frame,text="有 FFmpeg 时生成 MP4",variable=video).grid(row=9,column=0,columnspan=3,sticky="w")
+        ttk.Checkbutton(frame,text="保留 Fluent transcript / 残差源文件",variable=transcript).grid(row=10,column=0,columnspan=3,sticky="w")
+        def check():
+            try:
+                found=find_fluent(path.get().strip() or None)
+                from importlib import import_module
+                for mod in ("ansys.fluent.core","h5py","numpy","scipy","matplotlib"):
+                    import_module(mod)
+                messagebox.showinfo("本机预检",f"{found.executable}\n可用 {available_cpus()} 核。\n尚未验证软件许可证或启动。",parent=dialog)
+            except (OSError, ValueError, ImportError) as exc:
+                messagebox.showerror("本机预检",str(exc),parent=dialog)
+        def commit():
+            try:
+                new=RunOutputs(monitors=monitors.get(),monitor_names=tuple(x.strip() for x in re.split(r"[、,，]",mon_names.get()) if x.strip()),
+                               animations=animations.get(),animation_names=tuple(x.strip() for x in re.split(r"[、,，]",anim_names.get()) if x.strip()),
+                               animation_every=int(frequency.get()),video=video.get(),fps=int(fps.get()),transcript=transcript.get())
+            except ValueError as exc:
+                messagebox.showerror("设置有误",str(exc),parent=dialog)
+                return
+            self.output_options=new
+            self.fluent_path=Path(path.get().strip()).expanduser() if path.get().strip() else None
+            self.output_root=Path(dest.get().strip()).expanduser() if dest.get().strip() else None
+            for row in self.rows:
+                if not row.post_only:
+                    row.refresh_route(self.output_root)
+                row.state=row.message=""
+            self.save_preferences()
+            dialog.destroy()
+            self.render()
+        buttons=ttk.Frame(frame);buttons.grid(row=11,column=0,columnspan=3,sticky="e",pady=(12,0))
+        ttk.Button(buttons,text="检查本机",command=check).pack(side="left",padx=5)
+        ttk.Button(buttons,text="取消",command=dialog.destroy).pack(side="left",padx=5)
+        ttk.Button(buttons,text="应用",command=commit,style="Primary.TButton").pack(side="left")
 
     def configure_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -196,6 +291,8 @@ class BatchWindow:
         post_status.bind("<Configure>", lambda event: post_status.configure(wraplength=event.width))
         self.post_button = ttk.Button(options, text="后处理设置…", command=self.open_post_options)
         self.post_button.grid(row=0, column=4, sticky="e")
+        self.run_settings_button = ttk.Button(options, text="运行与保存…", command=self.open_run_settings)
+        self.run_settings_button.grid(row=0,column=5,padx=(6,0),sticky="e")
 
         queue_card = ttk.Frame(body, style="Card.TFrame", borderwidth=1, relief="solid")
         queue_card.grid(row=1, column=0, sticky="nsew")
@@ -219,6 +316,10 @@ class BatchWindow:
         self.add_existing_button = ttk.Button(toolbar, text="添加已算 Case…", style="Add.TButton",
                                               command=lambda: self.choose_cases(post_only=True))
         self.add_existing_button.grid(row=0, column=2, padx=(6, 0))
+        self.manifest_button = ttk.Button(toolbar, text="打开结果清单…", command=self.choose_manifest)
+        self.manifest_button.grid(row=0,column=3,padx=(6,0),sticky="w")
+        self.import_folder_button = ttk.Button(toolbar, text="导入文件夹…", command=self.choose_case_folder)
+        self.import_folder_button.grid(row=0,column=8,padx=(6,0),sticky="w")
 
         table = ttk.Frame(queue_card, style="Card.TFrame")
         table.grid(row=1, column=0, sticky="nsew")
@@ -270,9 +371,28 @@ class BatchWindow:
         if self.running:
             return
         title = "选择已算完的 Fluent Case" if post_only else "选择 Fluent Case 文件"
-        file_pattern = "*.cas.h5" if post_only else "*.cas.h5 *.cas"
+        file_pattern = "*.cas.h5" if post_only else "*.cas.h5 *.cas *.cas.gz"
         chosen = filedialog.askopenfilenames(parent=self.root, title=title,
                                             filetypes=[("Fluent Case", file_pattern)])
+        self.add_to_queue(chosen, post_only=post_only)
+
+    def choose_case_folder(self) -> None:
+        if self.running:
+            return
+        folder = filedialog.askdirectory(parent=self.root, title="递归导入文件夹中的 Fluent Case", mustexist=True)
+        if not folder:
+            return
+        try:
+            cases = discover_cases(Path(folder))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("目录无法导入", str(exc), parent=self.root)
+            return
+        if cases:
+            self.add_to_queue(cases, post_only=False)
+        else:
+            self.notice.set("该目录没有找到可导入的 Fluent Case。")
+
+    def add_to_queue(self, chosen, *, post_only) -> None:
         existing = {(path_key(row.case), row.post_only) for row in self.rows}
         first_new = len(self.rows)
         for filename in chosen:
@@ -281,7 +401,7 @@ class BatchWindow:
                 continue
             key = (path_key(path), post_only)
             if key not in existing:
-                route = resolve(path, folder=path.parent) if post_only else resolve(path)
+                route = portable_route(path, folder=path.parent if post_only else self.output_root)
                 self.rows.append(CaseRow(path, route, post_only=post_only))
                 existing.add(key)
         if len(self.rows) > first_new:
@@ -290,6 +410,37 @@ class BatchWindow:
             self.notice.set(f"已加入 {len(self.rows) - first_new} 个算例，运行方式为{mode}。")
         elif chosen:
             self.notice.set("请选择尚未添加的已算 .cas.h5 文件。" if post_only else "所选 Case 已在队列中。")
+
+    def choose_manifest(self) -> None:
+        if self.running:
+            return
+        fname = filedialog.askopenfilename(parent=self.root,title="选算例结果目录中的 run.json",
+                                           filetypes=[("Fluent 结果清单", "*.json")])
+        if not fname:
+            return
+        try:
+            try:
+                case, data, pdf = read_run_manifest(Path(fname), include_pdf=True)
+            except MissingRunInput as exc:
+                if exc.key != "case":
+                    raise
+                selected = filedialog.askopenfilename(parent=self.root, title="原始 Case 已移动：请选择同一个文件",
+                                                      filetypes=[("Fluent Case", "*.cas.h5 *.cas *.cas.gz")])
+                if not selected:
+                    return
+                case, data, pdf = read_run_manifest(Path(fname), include_pdf=True, case_override=selected)
+            if not case.name.lower().endswith(".cas.h5"):
+                raise ValueError("桌面版仅后处理入口支持 CFF Case（.cas.h5）。")
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("结果清单不可用", str(exc), parent=self.root)
+            return
+        for i,row in enumerate(self.rows):
+            if row.post_only and row.case == case and row.data == data:
+                self.render(i)
+                return
+        self.rows.append(CaseRow(case, portable_route(case,folder=data.parent), data=data,pdf_table=pdf,post_only=True))
+        self.render(len(self.rows)-1)
+        self.notice.set("已按结果清单配对原 Case 与 Data；无需再选择一份新 Case。")
 
     def remove_case(self) -> None:
         index = self.selected_index()
@@ -340,7 +491,8 @@ class BatchWindow:
             (6, "secondary", "二次风进口（无则填「无」）", row.secondary or ("" if conflicted_secondary else row.route.secondary)),
             (7, "variant", "二次风工况分支", row.variant or row.route.variant),
             (8, "extra", "结果名附加标签", row.extra or row.route.extra),
-            (9, "folder", "指定保存目录（空白自动匹配）", row.folder or ""),
+            (9, "folder", "指定保存目录（空白用默认）", row.folder or ""),
+            (10, "pdf_table", "配套 FGM/PDF 表（可选）", row.pdf_table or ""),
         ):
             initial_values[field] = str(value)
             values[field] = tk.StringVar(value=initial_values[field])
@@ -354,7 +506,7 @@ class BatchWindow:
 
         def choose_data() -> None:
             selected = filedialog.askopenfilename(parent=window, title="选择配套 Data 文件",
-                                                   filetypes=[("Fluent Data", "*.dat.h5 *.dat")])
+                                                   filetypes=[("Fluent Data", "*.dat.h5 *.dat *.dat.gz")])
             if selected:
                 values["data"].set(selected)
 
@@ -366,6 +518,12 @@ class BatchWindow:
 
         ttk.Button(panel, text="选择…", command=choose_data).grid(row=2, column=2, padx=(6, 0))
         ttk.Button(panel, text="选择…", command=choose_folder).grid(row=9, column=2, padx=(6, 0))
+        def choose_pdf() -> None:
+            selected = filedialog.askopenfilename(parent=window, title="选择 Fluent 燃烧 PDF 查表文件",
+                                                   filetypes=[("Fluent PDF table","*.pdf *.pdf.gz")])
+            if selected:
+                values["pdf_table"].set(selected)
+        ttk.Button(panel,text="选择…",command=choose_pdf).grid(row=10,column=2,padx=(6,0))
 
         def save() -> None:
             cleaned = {field: value.get().strip() for field, value in values.items()}
@@ -378,11 +536,12 @@ class BatchWindow:
             row.post_only = mode.get() == "仅后处理"
             row.data = Path(cleaned["data"]) if cleaned["data"] else None
             row.folder = Path(cleaned["folder"]) if cleaned["folder"] else None
+            row.pdf_table = Path(cleaned["pdf_table"]) if cleaned["pdf_table"] else None
             for field in SETTINGS:
                 if cleaned[field] != initial_values[field]:
                     setattr(row, field, cleaned[field])
             row.state = row.message = ""
-            row.refresh_route()
+            row.refresh_route(self.output_root)
             window.destroy()
             self.render(index)
 
@@ -413,12 +572,12 @@ class BatchWindow:
             return
         row = self.rows[index]
         ready, _, _ = self.inspect_row(row)
-        base = row.case.parent if row.post_only else row.route.folder
-        if ready and result_directory(ready.case_out).is_dir():
-            base = result_directory(ready.case_out)
+        base = ready.data_out.parent if ready and row.post_only else row.case.parent if row.post_only else row.route.folder
+        if ready and result_directory(ready.case_out, ready.data_out).is_dir():
+            base = result_directory(ready.case_out, ready.data_out)
         if base is not None and base.is_dir():
             try:
-                os.startfile(base)
+                open_folder(base)
             except OSError as error:
                 messagebox.showerror("打不开结果目录", str(error), parent=self.root)
 
@@ -453,24 +612,28 @@ class BatchWindow:
         try:
             iterations = row.iterations or positive_integer(self.default_iterations.get().strip())
             folder = row.route.folder
-            if folder is None or not folder.is_dir():
-                return None, "待确认", "请选择已有的保存目录。"
-            if not row.case.is_file() or not row.case.name.lower().endswith((".cas", ".cas.h5")):
+            if folder is None or (folder.exists() and not folder.is_dir()):
+                return None, "待确认", "保存目录不可用。不存在的输出目录会在运行时创建。"
+            if not row.case.is_file() or not row.case.name.lower().endswith((".cas", ".cas.h5", ".cas.gz")):
                 return None, "待处理", "输入 Case 文件不存在或格式有误。"
-            if row.data and (not row.data.is_file() or not row.data.name.lower().endswith((".dat", ".dat.h5"))):
+            if row.data and (not row.data.is_file() or not row.data.name.lower().endswith((".dat", ".dat.h5", ".dat.gz"))):
                 return None, "待处理", "起始 Data 文件不存在或格式有误。"
             stem = f"{row.route.stem}-iter{iterations}"
-            case_out = folder / f"{stem}.cas.h5"
+            case_out = row.case
             data_out = folder / f"{stem}.dat.h5"
             signature = [file_stamp(row.case), file_stamp(row.data) if row.data else None,
-                         iterations, row.route.model.casefold()]
+                         iterations, self.output_options.monitors, list(self.output_options.monitor_names),
+                         self.output_options.animations, list(self.output_options.animation_names),
+                         self.output_options.animation_every, self.output_options.transcript,
+                         self.output_options.video, self.output_options.fps,
+                         file_stamp(row.pdf_table) if row.pdf_table else None]
             ready = ReadyRow(row, iterations, stem, case_out, data_out, signature)
             if self.completion_log.matches(case_out, data_out, signature):
                 if not post_completed(case_out, data_out, self.post_options):
                     ready.post_only = True
-                    return ready, "待后处理", "Case/Data 已保存，可直接生成所选输出。"
+                    return ready, "待后处理", "Data 已保存，可配原 Case 直接生成所选输出。"
                 return ready, "已保存", "当前设置的输出已保存。"
-            if case_out.exists() or data_out.exists():
+            if data_out.exists() or data_out.is_symlink() or (folder / f"{stem}-run").exists():
                 return None, "结果重名", "目标已有文件，请在单项设置中加一个附加标签或另选保存目录。"
             return ready, "待跑", ""
         except (ValueError, OSError) as error:
@@ -496,12 +659,12 @@ class BatchWindow:
             else:
                 tags = ("problem",) if state not in {"待跑", "待后处理"} else ()
             post_source = row.case if row.post_only else ready.case_out if ready and ready.post_only else None
-            post_folder = result_directory(post_source) if post_source else None
+            post_folder = result_directory(post_source, ready.data_out if ready else None) if post_source else None
             stem = ready.stem if ready else row.route.stem
             if row.post_only and not ready:
                 stem = post_folder.name.removesuffix("-post")
             folder = post_folder or row.route.folder
-            shown_folder = str(folder).split("case_data\\", maxsplit=1)[-1] if folder else "待确认"
+            shown_folder = str(folder) if folder else "待确认"
             self.tree.insert("", "end", iid=str(index), tags=tags, values=(
                 index + 1, row.case.name, "—" if row.post_only else row.iterations or self.default_iterations.get().strip(),
                 stem or "待确认", shown_folder, current_state,
@@ -526,13 +689,16 @@ class BatchWindow:
         self.start_button.state(["!disabled"] if self.rows and not self.running else ["disabled"])
         self.iteration_entry.state(["disabled"] if self.running else ["!disabled"])
         self.post_button.state(["disabled"] if self.running else ["!disabled"])
+        self.run_settings_button.state(["disabled"] if self.running else ["!disabled"])
+        self.manifest_button.state(["disabled"] if self.running else ["!disabled"])
+        self.import_folder_button.state(["disabled"] if self.running else ["!disabled"])
         self.result_button.state(["disabled"])
         if index is None or index >= len(self.rows):
             self.details.set("选中一行可查看完整保存路径。")
             return
         row = self.rows[index]
         ready, _state, message = self.inspect_row(row)
-        folder = row.case.parent if row.post_only else row.route.folder
+        folder = ready.data_out.parent if ready and row.post_only else row.case.parent if row.post_only else row.route.folder
         if folder is not None and folder.is_dir():
             self.result_button.state(["!disabled"])
         init = "从配套 Data 续算" if row.data else "从头初始化"
@@ -540,12 +706,12 @@ class BatchWindow:
             init += "，全部流体区 Patch Progress Variable = 1"
         if row.post_only or (ready and ready.post_only):
             source = ready.case_out if ready else row.case
-            details = f"仅读取已保存的 Case/Data\n读取  {source}\n导出至  {result_directory(source)}"
+            details = f"仅读取原 Case 和已有 Data\n读取  {source}\n导出至  {result_directory(source, ready.data_out if ready else None)}"
         else:
-            destination = str(ready.case_out if ready else folder or "待确认")
+            destination = str(ready.data_out if ready else folder or "待确认")
             details = f"{init}\n保存至  {destination}"
             if ready and self.post_options.selected:
-                details += f"\n后处理  {result_directory(ready.case_out)}"
+                details += f"\n后处理  {result_directory(ready.case_out, ready.data_out)}"
         self.details.set(details + (f"\n{row.message or message}" if row.message or message else ""))
 
     def start_batch(self) -> None:
@@ -553,7 +719,7 @@ class BatchWindow:
             return
         for row in self.rows:
             if not row.post_only:
-                row.refresh_route()
+                row.refresh_route(self.output_root)
             row.state = row.message = ""
 
         ready_rows = []
@@ -566,7 +732,7 @@ class BatchWindow:
                 return
             if state == "已保存":
                 continue
-            key = path_key(ready.case_out)
+            key = path_key(ready.data_out)
             if key in seen:
                 self.render(index)
                 messagebox.showwarning("队列内结果重名", "请为这一项添加不同的结果名标签或选择不同的目录。", parent=self.root)
@@ -594,32 +760,34 @@ class BatchWindow:
         dialog.grab_set()
         frame = ttk.Frame(dialog, padding=16)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text=f"待处理 {len(rows)} 项，勾选 {len(self.post_options.selected)} 个后处理输出。将启动独立 Fluent 会话并占用许可证。",
+        ttk.Label(frame, text=f"待处理 {len(rows)} 项，勾选 {len(self.post_options.selected)} 个后处理输出。将启动独立 Fluent 会话并占用许可证，不重写原 Case。",
                   wraplength=750).pack(anchor="w", pady=(0, 10))
         preview = tk.Text(frame, wrap="word", height=10, font=(FONT, 10), foreground=INK, padx=10, pady=8)
         preview.pack(fill="both", expand=True)
         for number, item in enumerate(rows, start=1):
             if item.post_only:
-                preview.insert("end", f"{number}. {item.case_out.name}　仅后处理\n    {result_directory(item.case_out)}\n\n")
+                preview.insert("end", f"{number}. {item.case_out.name}　仅后处理\n    {result_directory(item.case_out, item.data_out)}\n\n")
                 continue
             start = f"续算 {item.row.data.name}" if item.row.data else "初始化"
             if not item.row.data and item.row.route.model.casefold() == "fgm":
                 start += "、FGM Patch"
-            preview.insert("end", f"{number}. {item.row.case.name}　{item.iterations} 步　{start}\n    {item.case_out}\n\n")
+            preview.insert("end", f"{number}. {item.row.case.name}　{item.iterations} 步　{start}\n    Data：{item.data_out}\n\n")
         preview.configure(state="disabled")
         accepted = False
         core_count = tk.StringVar(value=str(self.processors))
+        cpu_limit = available_cpus()
 
         def start() -> None:
             nonlocal accepted
             try:
                 processors = positive_integer(core_count.get().strip())
-                if processors > (os.cpu_count() or 1):
-                    raise ValueError(f"本机最多可选 {os.cpu_count() or 1} 核。")
+                if processors > cpu_limit:
+                    raise ValueError(f"本进程最多可选 {cpu_limit} 核。")
             except ValueError:
-                messagebox.showerror("求解核数有误", f"请输入 1 至 {os.cpu_count() or 1} 的整数。", parent=dialog)
+                messagebox.showerror("求解核数有误", f"请输入 1 至 {cpu_limit} 的整数。", parent=dialog)
                 return
             self.processors = processors
+            self.save_preferences()
             accepted = True
             dialog.destroy()
 
@@ -634,16 +802,20 @@ class BatchWindow:
         return accepted
 
     def run_worker(self, rows: list[ReadyRow]) -> None:
+        artifacts = set()
         def report(index: int, status: str, message: str) -> None:
+            if status=="artifact_warning":
+                artifacts.add(index)
             self.events.put((index, status, message))
 
         try:
             from solver_batch import BatchJob, run_batch
 
-            jobs = [BatchJob(item.case_out, item.data_out, 0, item.case_out.parent, item.stem,
-                             item.row.route.model, post_only=True) if item.post_only else
-                    BatchJob(item.row.case, item.row.data, item.iterations, item.case_out.parent,
-                             item.stem, item.row.route.model) for item in rows]
+            jobs = [BatchJob(item.case_out, item.data_out, 0, item.data_out.parent, item.stem,
+                             "", post_only=True, pdf_table=item.row.pdf_table) if item.post_only else
+                    BatchJob(item.row.case, item.row.data, item.iterations, item.data_out.parent,
+                             item.stem, "", pdf_table=item.row.pdf_table, outputs=self.output_options)
+                    for item in rows]
             if self.post_options.selected:
                 warned = set()
                 completed = 0
@@ -666,15 +838,16 @@ class BatchWindow:
                     post_report(index, "post_warning" if failed else "post_saved", message)
                     completed += not failed
 
-                run_batch(jobs, post_report, processors=self.processors, after_save=after_save)
+                run_batch(jobs, post_report, processors=self.processors, fluent_path=self.fluent_path, after_save=after_save)
                 suffix = f"后处理成功 {completed} 项，待检查 {len(warned)} 项。"
             else:
-                run_batch(jobs, report, processors=self.processors)
+                run_batch(jobs, report, processors=self.processors, fluent_path=self.fluent_path)
                 suffix = ""
         except Exception as error:
             report(-1, "batch_error", str(error) or type(error).__name__)
         else:
-            report(-1, "batch_done", f"批次结束。{suffix or f'保存了 {len(rows)} 组 Case/Data。'}")
+            report(-1, "batch_done", f"批次结束。{suffix or '未重写原 Case。'}" +
+                   (f" {len(artifacts)} 项有附加输出警告，请查看结果清单。" if artifacts else ""))
 
     def handle_events(self) -> None:
         try:
@@ -685,6 +858,8 @@ class BatchWindow:
                     item.row.message = message
                     if status in {"running", "saved", "error", "post_running", "post_saved", "post_warning"}:
                         item.row.state = status
+                    if status == "artifact_warning":
+                        item.row.state = "post_warning"
                     if status == "saved":
                         try:
                             self.completion_log.record(item.case_out, item.data_out, item.signature)
@@ -709,8 +884,7 @@ class BatchWindow:
 
 def main() -> None:
     root = tk.Tk()
-    state_dir = Path(os.environ.get("LOCALAPPDATA", Path(__file__).parent))
-    BatchWindow(root, CompletionLog(state_dir / "FluentBatchQueue" / "completed"))
+    BatchWindow(root, CompletionLog(preferences_dir() / "completed"))
     root.mainloop()
 
 

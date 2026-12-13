@@ -1,4 +1,4 @@
-"""Run selected postprocessing modules against a published Case/Data pair."""
+"""Postprocess the original Case together with its associated Data."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -29,11 +29,12 @@ class PostOptions:
         return {"wall_name": self.wall_name, "wall_zone": self.wall_zone, "outlet_name": self.outlet_name}
 
 
-def result_directory(case: Path) -> Path:
-    for suffix in (".cas.h5", ".cas"):
-        if case.name.lower().endswith(suffix):
-            return case.with_name(f"{case.name[:-len(suffix)]}-post")
-    raise ValueError(f"无法识别 Case 文件名：{case.name}")
+def result_directory(case: Path, data: Path | None = None) -> Path:
+    source = data if data is not None else case
+    for suffix in (".dat.h5",".dat.gz",".dat") if data is not None else (".cas.h5",".cas.gz",".cas"):
+        if source.name.lower().endswith(suffix):
+            return source.with_name(f"{source.name[:-len(suffix)]}-post")
+    raise ValueError(f"无法识别 Fluent 文件名：{source.name}")
 
 
 def _stamp(path: Path | None) -> list | None:
@@ -43,8 +44,8 @@ def _stamp(path: Path | None) -> list | None:
     return [str(path.resolve()), stat.st_size, stat.st_mtime_ns]
 
 
-def _prior_runs(case: Path):
-    root = result_directory(case)
+def _prior_runs(case: Path, data: Path):
+    root = result_directory(case, data)
     if root.is_dir():
         for folder in sorted(root.glob("run-*"), reverse=True):
             if folder.is_dir():
@@ -63,7 +64,7 @@ def _pending_modules(case: Path, data: Path, options: PostOptions) -> set[str]:
     try:
         inputs = [_stamp(case), _stamp(data)]
         references = [_stamp(options.wall_reference), _stamp(options.outlet_reference)]
-        for folder, summary in _prior_runs(case):
+        for folder, summary in _prior_runs(case,data):
             if (summary.get("inputs") != inputs or summary.get("references") != references
                     or summary.get("geometry") != options.geometry()):
                 continue
@@ -94,7 +95,7 @@ def process_saved_case(solver, case: Path, data: Path, options: PostOptions,
 
     inputs = [_stamp(case), _stamp(data)]
     references = [_stamp(options.wall_reference), _stamp(options.outlet_reference)]
-    root = result_directory(case)
+    root = result_directory(case,data)
     pending = _pending_modules(case, data, options)
     if not pending:
         return root, 0, 0
@@ -103,15 +104,35 @@ def process_saved_case(solver, case: Path, data: Path, options: PostOptions,
     destination = Path(mkdtemp(prefix=f"run-{stamp}-", dir=root))
     if pending & LOG_MODULES:
         raw_output = destination / "_monitor_inputs"
-        if transcript is None:
-            transcript = next((folder / "_monitor_inputs" / "solve.trn" for folder, old in _prior_runs(case)
-                               if old.get("inputs") == inputs and (folder / "_monitor_inputs" / "solve.trn").is_file()), None)
-        if transcript is not None and transcript.is_file():
+        report_files = []
+        if transcript is not None:
+            report_files = list(transcript.parent.glob("report-*.out"))
+        else:
+            native = data.with_name(result_directory(case,data).name.removesuffix("-post")+"-run")
+            native_logs = native/"solve.trn"
+            if native_logs.is_file():
+                transcript = native_logs
+            report_files = list((native/"monitors").glob("report-*.out"))
+            for old_folder, old in _prior_runs(case,data):
+                if old.get("inputs") != inputs:
+                    continue
+                previous = old_folder/"_monitor_inputs"
+                if transcript is None and (previous/"solve.trn").is_file():
+                    transcript = previous/"solve.trn"
+                if not report_files:
+                    report_files.extend(previous.glob("report-*.out"))
+                if transcript is not None and report_files:
+                    break
+        if report_files or (transcript is not None and transcript.is_file()):
             raw_output.mkdir()
-            copy2(transcript, raw_output / "solve.trn")
-            for path in transcript.parent.glob("report-*.out"):
-                copy2(path, raw_output / path.name)
-            transcript = raw_output / "solve.trn"
+            if transcript is not None and transcript.is_file():
+                copy2(transcript, raw_output/"solve.trn")
+            for path in report_files:
+                copy2(path, raw_output/path.name)
+            # A monitor module only needs the parent directory; residual
+            # modules still require a real solve.trn.
+            transcript = raw_output/"solve.trn"
+
 
     options_for_run = dict(case_path=case, data_path=data, output_folder=destination,
                            selected=pending, report=report, transcript=transcript,
