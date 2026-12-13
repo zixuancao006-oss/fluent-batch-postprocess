@@ -1,0 +1,718 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import threading
+import tkinter as tk
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from tkinter import filedialog, messagebox, ttk
+
+from queue_paths import Route, resolve
+from postprocess_batch import PostOptions, post_completed, process_saved_case, result_directory
+
+
+FONT = "Microsoft YaHei UI"
+BG = "#eef3f7"
+SURFACE = "#ffffff"
+BORDER = "#dbe4ec"
+INK = "#183047"
+MUTED = "#51687b"
+NAVY = "#172d45"
+ACCENT = "#087c73"
+SETTINGS = ("grid", "model", "pressure", "secondary", "variant", "extra")
+
+
+@dataclass
+class CaseRow:
+    case: Path
+    route: Route
+    data: Path | None = None
+    iterations: int | None = None
+    folder: Path | None = None
+    grid: str = ""
+    model: str = ""
+    pressure: str = ""
+    secondary: str = ""
+    variant: str = ""
+    extra: str = ""
+    post_only: bool = False
+    state: str = ""
+    message: str = ""
+
+    def refresh_route(self) -> None:
+        self.route = resolve(
+            self.case, folder=self.folder,
+            **{field: getattr(self, field) for field in SETTINGS},
+        )
+
+
+def positive_integer(text: str) -> int:
+    if not (text.isascii() and text.isdecimal() and 1 <= int(text) <= 2_147_483_647):
+        raise ValueError("迭代次数请输入 1 至 2147483647 的整数。")
+    return int(text)
+
+
+def path_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))
+
+
+def file_stamp(path: Path) -> list[str | int]:
+    stat = path.stat()
+    return [path_key(path), stat.st_size, stat.st_mtime_ns]
+
+
+class CompletionLog:
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+
+    def marker(self, case_out: Path) -> Path:
+        key = hashlib.sha256(path_key(case_out).encode("utf-8")).hexdigest()
+        return self.directory / f"{key}.json"
+
+    def matches(self, case_out: Path, data_out: Path, signature: list) -> bool:
+        try:
+            expected = [signature, file_stamp(case_out), file_stamp(data_out)]
+            return json.loads(self.marker(case_out).read_text(encoding="utf-8")) == expected
+        except (OSError, ValueError):
+            return False
+
+    def record(self, case_out: Path, data_out: Path, signature: list) -> None:
+        record = [signature, file_stamp(case_out), file_stamp(data_out)]
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile("w", encoding="utf-8", dir=self.directory, delete=False) as handle:
+            temp_path = Path(handle.name)
+        try:
+            temp_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temp_path, self.marker(case_out))
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+
+@dataclass
+class ReadyRow:
+    row: CaseRow
+    iterations: int
+    stem: str
+    case_out: Path
+    data_out: Path
+    signature: list
+    post_only: bool = False
+
+
+class BatchWindow:
+    def __init__(self, root: tk.Tk, completion_log: CompletionLog) -> None:
+        self.root = root
+        self.completion_log = completion_log
+        self.rows: list[CaseRow] = []
+        self.events: queue.Queue = queue.Queue()
+        self.running = False
+        self.refresh_id: str | None = None
+        self.ready: list[ReadyRow] = []
+        self.default_iterations = tk.StringVar(value="500")
+        self.processors = min(4, os.cpu_count() or 1)
+        self.post_options = PostOptions()
+        self.post_summary = tk.StringVar(value="未勾选输出模块")
+        self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
+        self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
+
+        root.title("Fluent 批处理与后处理")
+        width = max(880, min(1200, root.winfo_screenwidth() - 72))
+        height = max(560, min(724, root.winfo_screenheight() - 104))
+        root.geometry(f"{width}x{height}")
+        root.minsize(880, 560)
+        root.configure(background=BG)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.build_ui()
+        self.default_iterations.trace_add("write", self.default_changed)
+        root.after(120, self.handle_events)
+
+    def configure_styles(self) -> None:
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure(".", font=(FONT, 10), foreground=INK, bordercolor=BORDER,
+                        lightcolor=BORDER, darkcolor=BORDER)
+        style.configure("TFrame", background=BG)
+        style.configure("TLabel", background=BG)
+        style.configure("Muted.TLabel", foreground=MUTED)
+        style.configure("Header.TFrame", background=NAVY)
+        style.configure("Title.TLabel", background=NAVY, foreground=SURFACE, font=(FONT, 21, "bold"))
+        style.configure("Card.TFrame", background=SURFACE)
+        style.configure("Card.TLabel", background=SURFACE)
+        style.configure("CardMuted.TLabel", background=SURFACE, foreground=MUTED)
+        style.configure("Section.TLabel", background=SURFACE, font=(FONT, 11, "bold"))
+        style.configure("DialogTitle.TLabel", background=BG, font=(FONT, 15, "bold"))
+        style.configure("TNotebook", background=BG, bordercolor=BORDER, tabmargins=(0, 0, 0, 0))
+        style.configure("TNotebook.Tab", padding=(13, 7), background="#e2ebf2", foreground=MUTED)
+        style.map("TNotebook.Tab", background=[("selected", SURFACE), ("active", "#edf5f7")],
+                  foreground=[("selected", "#08645d")])
+        style.configure("Module.TCheckbutton", background=SURFACE, padding=(3, 4))
+        style.map("Module.TCheckbutton", background=[("active", "#eaf6f3")])
+        style.configure("TLabelframe", background=BG, bordercolor=BORDER)
+        style.configure("TLabelframe.Label", background=BG, foreground=INK, font=(FONT, 10, "bold"))
+        style.configure("TEntry", padding=(8, 6), fieldbackground=SURFACE)
+        style.configure("TButton", background=SURFACE, padding=(11, 6), focusthickness=2)
+        style.map("TButton", background=[("disabled", "#f5f7f9"), ("pressed", "#e4eef3"), ("active", "#edf4f7")],
+                  foreground=[("disabled", "#748797")])
+        style.configure("Add.TButton", foreground="#08645d", bordercolor="#b1d6ce", background="#eaf6f3")
+        style.map("Add.TButton", background=[("disabled", "#f5f7f9"), ("active", "#d7eee9")])
+        style.configure("Primary.TButton", background=ACCENT, foreground=SURFACE, bordercolor=ACCENT,
+                        lightcolor=ACCENT, darkcolor=ACCENT, padding=(15, 8), font=(FONT, 10, "bold"))
+        style.map("Primary.TButton", background=[("disabled", "#496275"), ("pressed", "#09635d"), ("active", "#086a63")],
+                  foreground=[("disabled", "#edf3f7")], bordercolor=[("disabled", "#496275")])
+        style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, rowheight=34,
+                        borderwidth=0, relief="flat")
+        style.configure("Treeview.Heading", background="#eaf0f5", foreground="#365169",
+                        padding=(7, 7), font=(FONT, 10, "bold"), relief="flat")
+        style.map("Treeview", background=[("selected", "#d7efeb")], foreground=[("selected", INK)])
+
+    def build_ui(self) -> None:
+        self.configure_styles()
+
+        header = ttk.Frame(self.root, padding=(24, 14), style="Header.TFrame")
+        header.pack(fill="x")
+        ttk.Label(header, text="Fluent 批处理与后处理", style="Title.TLabel").pack(side="left")
+        self.start_button = ttk.Button(header, text="开始批跑…", command=self.start_batch, style="Primary.TButton")
+        self.start_button.pack(side="right")
+        self.start_button.state(["disabled"])
+
+        body = ttk.Frame(self.root, padding=(24, 16))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(1, weight=1)
+
+        options = ttk.Frame(body, style="Card.TFrame", padding=(14, 9), borderwidth=1, relief="solid")
+        options.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        options.columnconfigure(3, weight=1)
+        ttk.Label(options, text="统一迭代数", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.iteration_entry = ttk.Entry(options, textvariable=self.default_iterations, width=8, justify="center")
+        self.iteration_entry.grid(row=0, column=1, padx=(12, 16))
+        ttk.Separator(options, orient="vertical").grid(row=0, column=2, sticky="ns", padx=(0, 16), pady=3)
+        post_status = ttk.Label(options, textvariable=self.post_summary, style="CardMuted.TLabel", justify="left")
+        post_status.grid(row=0, column=3, sticky="ew", padx=(0, 12))
+        post_status.bind("<Configure>", lambda event: post_status.configure(wraplength=event.width))
+        self.post_button = ttk.Button(options, text="后处理设置…", command=self.open_post_options)
+        self.post_button.grid(row=0, column=4, sticky="e")
+
+        queue_card = ttk.Frame(body, style="Card.TFrame", borderwidth=1, relief="solid")
+        queue_card.grid(row=1, column=0, sticky="nsew")
+        queue_card.columnconfigure(0, weight=1)
+        queue_card.rowconfigure(1, weight=1)
+        toolbar = ttk.Frame(queue_card, style="Card.TFrame", padding=(14, 10))
+        toolbar.grid(row=0, column=0, sticky="ew")
+        toolbar.columnconfigure(3, weight=1)
+        ttk.Label(toolbar, text="算例队列", style="Section.TLabel").grid(row=0, column=0, padx=(0, 14))
+        self.edit_controls = []
+        for index, (label, command, column) in enumerate((
+            ("添加 Case…", self.choose_cases, 1), ("移出队列", self.remove_case, 7),
+            ("↑ 上移", lambda: self.move_case(-1), 4), ("↓ 下移", lambda: self.move_case(1), 5),
+            ("单项设置…", self.edit_case, 6),
+        )):
+            button = ttk.Button(toolbar, text=label, command=command, style="Add.TButton" if index == 0 else "TButton")
+            button.grid(row=0, column=column, padx=(6, 0) if index else 0)
+            if index:
+                button.state(["disabled"])
+            self.edit_controls.append(button)
+        self.add_existing_button = ttk.Button(toolbar, text="添加已算 Case…", style="Add.TButton",
+                                              command=lambda: self.choose_cases(post_only=True))
+        self.add_existing_button.grid(row=0, column=2, padx=(6, 0))
+
+        table = ttk.Frame(queue_card, style="Card.TFrame")
+        table.grid(row=1, column=0, sticky="nsew")
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        columns = ("index", "case", "iterations", "route", "folder", "state")
+        self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="browse")
+        for name, heading, width, minimum in (
+            ("index", "顺序", 58, 58), ("case", "输入 Case", 237, 130),
+            ("iterations", "步数", 70, 70), ("route", "结果名", 344, 140),
+            ("folder", "保存目录", 314, 145), ("state", "状态", 96, 96),
+        ):
+            anchor = "center" if width == minimum else "w"
+            self.tree.heading(name, text=heading, anchor=anchor)
+            self.tree.column(name, width=width, minwidth=minimum, stretch=width != minimum, anchor=anchor)
+        self.tree.tag_configure("problem", foreground="#82393c", background="#fff4f4")
+        self.tree.tag_configure("saved", foreground="#185b49", background="#f1f8f4")
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroller = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        scroller.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scroller.set)
+        self.tree.bind("<<TreeviewSelect>>", lambda _event: self.selection_changed())
+        self.tree.bind("<Double-1>", lambda event: self.edit_case() if self.tree.identify_region(event.x, event.y) == "cell" else None)
+
+        detail_card = ttk.Frame(body, style="Card.TFrame", padding=(14, 10), borderwidth=1, relief="solid")
+        detail_card.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        detail_card.columnconfigure(0, weight=1)
+        ttk.Label(detail_card, text="当前算例", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.result_button = ttk.Button(detail_card, text="打开结果目录", command=self.open_result_folder)
+        self.result_button.grid(row=0, column=1, sticky="e")
+        self.result_button.state(["disabled"])
+        label = ttk.Label(detail_card, textvariable=self.details, style="CardMuted.TLabel", justify="left")
+        label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        label.bind("<Configure>", lambda event: label.configure(wraplength=event.width))
+
+        status = ttk.Frame(body, padding=(0, 11, 0, 0))
+        status.grid(row=3, column=0, sticky="ew")
+        status.columnconfigure(1, weight=1)
+        ttk.Label(status, text="运行状态", font=(FONT, 10, "bold")).grid(row=0, column=0, sticky="nw", padx=(0, 12))
+        notice = ttk.Label(status, textvariable=self.notice, style="Muted.TLabel", justify="left")
+        notice.grid(row=0, column=1, sticky="ew")
+        notice.bind("<Configure>", lambda event: notice.configure(wraplength=event.width))
+
+    def selected_index(self) -> int | None:
+        selected = self.tree.selection()
+        return int(selected[0]) if selected else None
+
+    def choose_cases(self, *, post_only: bool = False) -> None:
+        if self.running:
+            return
+        title = "选择已算完的 Fluent Case" if post_only else "选择 Fluent Case 文件"
+        file_pattern = "*.cas.h5" if post_only else "*.cas.h5 *.cas"
+        chosen = filedialog.askopenfilenames(parent=self.root, title=title,
+                                            filetypes=[("Fluent Case", file_pattern)])
+        existing = {(path_key(row.case), row.post_only) for row in self.rows}
+        first_new = len(self.rows)
+        for filename in chosen:
+            path = Path(filename)
+            if post_only and not path.name.lower().endswith(".cas.h5"):
+                continue
+            key = (path_key(path), post_only)
+            if key not in existing:
+                route = resolve(path, folder=path.parent) if post_only else resolve(path)
+                self.rows.append(CaseRow(path, route, post_only=post_only))
+                existing.add(key)
+        if len(self.rows) > first_new:
+            self.render(first_new)
+            mode = "仅后处理" if post_only else "稳态求解"
+            self.notice.set(f"已加入 {len(self.rows) - first_new} 个算例，运行方式为{mode}。")
+        elif chosen:
+            self.notice.set("请选择尚未添加的已算 .cas.h5 文件。" if post_only else "所选 Case 已在队列中。")
+
+    def remove_case(self) -> None:
+        index = self.selected_index()
+        if index is not None and not self.running:
+            self.rows.pop(index)
+            self.render(min(index, len(self.rows) - 1))
+            self.notice.set(f"队列还有 {len(self.rows)} 个算例。")
+
+    def move_case(self, direction: int) -> None:
+        index = self.selected_index()
+        if self.running or index is None:
+            return
+        new_index = index + direction
+        if 0 <= new_index < len(self.rows):
+            self.rows[index], self.rows[new_index] = self.rows[new_index], self.rows[index]
+            self.render(new_index)
+
+    def edit_case(self) -> None:
+        index = self.selected_index()
+        if index is None or self.running:
+            return
+        row = self.rows[index]
+        window = tk.Toplevel(self.root)
+        window.title("单项设置")
+        window.transient(self.root)
+        window.configure(background=BG)
+        window.resizable(False, False)
+        window.grab_set()
+        panel = ttk.Frame(window, padding=18)
+        panel.grid()
+        panel.columnconfigure(1, weight=1)
+        ttk.Label(panel, text=row.case.name, style="Muted.TLabel", wraplength=550).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        values: dict[str, tk.StringVar] = {}
+        mode = tk.StringVar(value="仅后处理" if row.post_only else "稳态求解")
+        ttk.Label(panel, text="运行方式").grid(row=10, column=0, sticky="w", pady=4)
+        ttk.Combobox(panel, textvariable=mode, values=("稳态求解", "仅后处理"), state="readonly").grid(
+            row=10, column=1, sticky="ew", pady=4)
+        initial_values: dict[str, str] = {}
+        conflicted_grid = any("不一致" in issue and "网格" in issue for issue in row.route.issues)
+        conflicted_pressure = any("不一致" in issue and "压力" in issue for issue in row.route.issues)
+        conflicted_secondary = any("不一致" in issue and "二次风进口" in issue for issue in row.route.issues)
+        for position, field, label, value in (
+            (1, "iterations", "迭代数（空白沿用统一值）", row.iterations or ""),
+            (2, "data", "配套 Data（可选）", row.data or ""),
+            (3, "grid", "网格标签", row.grid or ("" if conflicted_grid else row.route.grid)),
+            (4, "model", "燃烧模型", row.model or row.route.model),
+            (5, "pressure", "环境压力标签", row.pressure or ("" if conflicted_pressure else row.route.pressure)),
+            (6, "secondary", "二次风进口（无则填「无」）", row.secondary or ("" if conflicted_secondary else row.route.secondary)),
+            (7, "variant", "二次风工况分支", row.variant or row.route.variant),
+            (8, "extra", "结果名附加标签", row.extra or row.route.extra),
+            (9, "folder", "指定保存目录（空白自动匹配）", row.folder or ""),
+        ):
+            initial_values[field] = str(value)
+            values[field] = tk.StringVar(value=initial_values[field])
+            ttk.Label(panel, text=label).grid(row=position, column=0, sticky="w", padx=(0, 12), pady=4)
+            if field == "folder" and row.route.candidates:
+                editor = ttk.Combobox(panel, textvariable=values[field], width=40,
+                                      values=tuple(map(str, row.route.candidates)))
+            else:
+                editor = ttk.Entry(panel, textvariable=values[field], width=42)
+            editor.grid(row=position, column=1, sticky="ew", pady=4)
+
+        def choose_data() -> None:
+            selected = filedialog.askopenfilename(parent=window, title="选择配套 Data 文件",
+                                                   filetypes=[("Fluent Data", "*.dat.h5 *.dat")])
+            if selected:
+                values["data"].set(selected)
+
+        def choose_folder() -> None:
+            selected = filedialog.askdirectory(parent=window, title="选择已有结果目录",
+                                                initialdir=row.route.folder or row.case.parent)
+            if selected:
+                values["folder"].set(selected)
+
+        ttk.Button(panel, text="选择…", command=choose_data).grid(row=2, column=2, padx=(6, 0))
+        ttk.Button(panel, text="选择…", command=choose_folder).grid(row=9, column=2, padx=(6, 0))
+
+        def save() -> None:
+            cleaned = {field: value.get().strip() for field, value in values.items()}
+            try:
+                iterations = positive_integer(cleaned["iterations"]) if cleaned["iterations"] else None
+            except ValueError as error:
+                messagebox.showerror("迭代数有误", str(error), parent=window)
+                return
+            row.iterations = iterations
+            row.post_only = mode.get() == "仅后处理"
+            row.data = Path(cleaned["data"]) if cleaned["data"] else None
+            row.folder = Path(cleaned["folder"]) if cleaned["folder"] else None
+            for field in SETTINGS:
+                if cleaned[field] != initial_values[field]:
+                    setattr(row, field, cleaned[field])
+            row.state = row.message = ""
+            row.refresh_route()
+            window.destroy()
+            self.render(index)
+
+        buttons = ttk.Frame(panel)
+        ttk.Label(panel, text="求解默认从头算。仅后处理默认读取 Case 旁的同名 Data。", style="Muted.TLabel").grid(
+            row=11, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        buttons.grid(row=12, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="取消", command=window.destroy).pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="应用", style="Primary.TButton", command=save).pack(side="left")
+        window.bind("<Escape>", lambda _event: window.destroy())
+
+    def open_post_options(self) -> None:
+        if self.running:
+            return
+        from postprocess_dialog import choose_post_options
+
+        choices = choose_post_options(self.root, self.post_options)
+        if choices is not None:
+            self.post_options = choices
+            self.post_summary.set(f"已选 {len(choices.selected)} 项输出" if choices.selected else "未勾选输出模块")
+            for row in self.rows:
+                row.state = row.message = ""
+            self.render()
+
+    def open_result_folder(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            return
+        row = self.rows[index]
+        ready, _, _ = self.inspect_row(row)
+        base = row.case.parent if row.post_only else row.route.folder
+        if ready and result_directory(ready.case_out).is_dir():
+            base = result_directory(ready.case_out)
+        if base is not None and base.is_dir():
+            try:
+                os.startfile(base)
+            except OSError as error:
+                messagebox.showerror("打不开结果目录", str(error), parent=self.root)
+
+    def default_changed(self, *_args) -> None:
+        if not self.running:
+            for row in self.rows:
+                row.state = row.message = ""
+        if self.refresh_id is not None:
+            self.root.after_cancel(self.refresh_id)
+        self.refresh_id = self.root.after(140, self.refresh_after_edit)
+
+    def refresh_after_edit(self) -> None:
+        self.refresh_id = None
+        self.render()
+
+    def inspect_row(self, row: CaseRow) -> tuple[ReadyRow | None, str, str]:
+        if row.post_only:
+            if not self.post_options.selected:
+                return None, "待确认", "仅后处理需要先勾选输出模块。"
+            if not row.case.is_file() or not row.case.name.lower().endswith(".cas.h5"):
+                return None, "待确认", "仅后处理需要 Fluent CFF Case（.cas.h5）。"
+            stem = row.case.name[:-7]
+            data = row.data or row.case.with_name(f"{stem}.dat.h5")
+            if not data.is_file() or not data.name.lower().endswith(".dat.h5"):
+                return None, "待确认", "找不到配套的 .dat.h5，请在单项设置中选择。"
+            ready = ReadyRow(row, 0, stem, row.case, data, [], post_only=True)
+            if post_completed(row.case, data, self.post_options):
+                return ready, "已保存", "已生成当前勾选的后处理输出。"
+            return ready, "待后处理", "使用已保存的 Case/Data。"
+        if row.route.issues:
+            return None, "待确认", "；".join(row.route.issues)
+        try:
+            iterations = row.iterations or positive_integer(self.default_iterations.get().strip())
+            folder = row.route.folder
+            if folder is None or not folder.is_dir():
+                return None, "待确认", "请选择已有的保存目录。"
+            if not row.case.is_file() or not row.case.name.lower().endswith((".cas", ".cas.h5")):
+                return None, "待处理", "输入 Case 文件不存在或格式有误。"
+            if row.data and (not row.data.is_file() or not row.data.name.lower().endswith((".dat", ".dat.h5"))):
+                return None, "待处理", "起始 Data 文件不存在或格式有误。"
+            stem = f"{row.route.stem}-iter{iterations}"
+            case_out = folder / f"{stem}.cas.h5"
+            data_out = folder / f"{stem}.dat.h5"
+            signature = [file_stamp(row.case), file_stamp(row.data) if row.data else None,
+                         iterations, row.route.model.casefold()]
+            ready = ReadyRow(row, iterations, stem, case_out, data_out, signature)
+            if self.completion_log.matches(case_out, data_out, signature):
+                if not post_completed(case_out, data_out, self.post_options):
+                    ready.post_only = True
+                    return ready, "待后处理", "Case/Data 已保存，可直接生成所选输出。"
+                return ready, "已保存", "当前设置的输出已保存。"
+            if case_out.exists() or data_out.exists():
+                return None, "结果重名", "目标已有文件，请在单项设置中加一个附加标签或另选保存目录。"
+            return ready, "待跑", ""
+        except (ValueError, OSError) as error:
+            return None, "待处理", str(error)
+
+    def render(self, select: int | None = None) -> None:
+        if select is None:
+            select = self.selected_index()
+        self.tree.delete(*self.tree.get_children())
+        for index, row in enumerate(self.rows):
+            ready, state, _message = self.inspect_row(row)
+            current_state = row.state if row.state and (self.running or row.state in {"error", "post_warning"}) else state
+            if current_state in {"saved", "post_saved", "已保存"}:
+                current_state, tags = "已保存", ("saved",)
+            elif current_state == "post_running":
+                current_state, tags = "后处理中", ()
+            elif current_state == "post_warning":
+                current_state, tags = "后处理待检查", ("problem",)
+            elif current_state == "running":
+                current_state, tags = "运行中", ()
+            elif current_state == "error":
+                current_state, tags = "失败", ("problem",)
+            else:
+                tags = ("problem",) if state not in {"待跑", "待后处理"} else ()
+            post_source = row.case if row.post_only else ready.case_out if ready and ready.post_only else None
+            post_folder = result_directory(post_source) if post_source else None
+            stem = ready.stem if ready else row.route.stem
+            if row.post_only and not ready:
+                stem = post_folder.name.removesuffix("-post")
+            folder = post_folder or row.route.folder
+            shown_folder = str(folder).split("case_data\\", maxsplit=1)[-1] if folder else "待确认"
+            self.tree.insert("", "end", iid=str(index), tags=tags, values=(
+                index + 1, row.case.name, "—" if row.post_only else row.iterations or self.default_iterations.get().strip(),
+                stem or "待确认", shown_folder, current_state,
+            ))
+        if select is not None and 0 <= select < len(self.rows):
+            item = str(select)
+            self.tree.selection_set(item)
+            self.tree.focus(item)
+            self.tree.see(item)
+        self.selection_changed()
+
+    def selection_changed(self) -> None:
+        index = self.selected_index()
+        has_selection = index is not None
+        enabled = (True, has_selection, has_selection and index > 0,
+                   has_selection and index < len(self.rows) - 1, has_selection)
+        for button, available in zip(self.edit_controls, enabled):
+            button.state(["!disabled"] if available and not self.running else ["disabled"])
+        self.add_existing_button.state(["disabled"] if self.running else ["!disabled"])
+        post_only_queue = self.rows and all(row.post_only for row in self.rows)
+        self.start_button.configure(text="开始后处理…" if post_only_queue else "开始批跑…")
+        self.start_button.state(["!disabled"] if self.rows and not self.running else ["disabled"])
+        self.iteration_entry.state(["disabled"] if self.running else ["!disabled"])
+        self.post_button.state(["disabled"] if self.running else ["!disabled"])
+        self.result_button.state(["disabled"])
+        if index is None or index >= len(self.rows):
+            self.details.set("选中一行可查看完整保存路径。")
+            return
+        row = self.rows[index]
+        ready, _state, message = self.inspect_row(row)
+        folder = row.case.parent if row.post_only else row.route.folder
+        if folder is not None and folder.is_dir():
+            self.result_button.state(["!disabled"])
+        init = "从配套 Data 续算" if row.data else "从头初始化"
+        if not row.data and row.route.model.casefold() == "fgm":
+            init += "，全部流体区 Patch Progress Variable = 1"
+        if row.post_only or (ready and ready.post_only):
+            source = ready.case_out if ready else row.case
+            details = f"仅读取已保存的 Case/Data\n读取  {source}\n导出至  {result_directory(source)}"
+        else:
+            destination = str(ready.case_out if ready else folder or "待确认")
+            details = f"{init}\n保存至  {destination}"
+            if ready and self.post_options.selected:
+                details += f"\n后处理  {result_directory(ready.case_out)}"
+        self.details.set(details + (f"\n{row.message or message}" if row.message or message else ""))
+
+    def start_batch(self) -> None:
+        if self.running or not self.rows:
+            return
+        for row in self.rows:
+            if not row.post_only:
+                row.refresh_route()
+            row.state = row.message = ""
+
+        ready_rows = []
+        seen: set[str] = set()
+        for index, row in enumerate(self.rows):
+            ready, state, message = self.inspect_row(row)
+            if ready is None:
+                self.render(index)
+                messagebox.showwarning(f"第 {index + 1} 项需要确认", message, parent=self.root)
+                return
+            if state == "已保存":
+                continue
+            key = path_key(ready.case_out)
+            if key in seen:
+                self.render(index)
+                messagebox.showwarning("队列内结果重名", "请为这一项添加不同的结果名标签或选择不同的目录。", parent=self.root)
+                return
+            seen.add(key)
+            ready_rows.append(ready)
+        if not ready_rows:
+            self.render()
+            self.notice.set("队列里的结果都已保存。")
+            return
+        if not self.confirm_run(ready_rows):
+            return
+        self.ready = ready_rows
+        self.running = True
+        self.notice.set(f"正在准备 Fluent，待处理 {len(ready_rows)} 个算例。")
+        self.render()
+        threading.Thread(target=self.run_worker, args=(ready_rows,), name="fluent-batch").start()
+
+    def confirm_run(self, rows: list[ReadyRow]) -> bool:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("确认后处理" if all(item.post_only for item in rows) else "确认批跑")
+        dialog.transient(self.root)
+        dialog.geometry("810x430")
+        dialog.configure(background=BG)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=f"待处理 {len(rows)} 项，勾选 {len(self.post_options.selected)} 个后处理输出。将启动独立 Fluent 会话并占用许可证。",
+                  wraplength=750).pack(anchor="w", pady=(0, 10))
+        preview = tk.Text(frame, wrap="word", height=10, font=(FONT, 10), foreground=INK, padx=10, pady=8)
+        preview.pack(fill="both", expand=True)
+        for number, item in enumerate(rows, start=1):
+            if item.post_only:
+                preview.insert("end", f"{number}. {item.case_out.name}　仅后处理\n    {result_directory(item.case_out)}\n\n")
+                continue
+            start = f"续算 {item.row.data.name}" if item.row.data else "初始化"
+            if not item.row.data and item.row.route.model.casefold() == "fgm":
+                start += "、FGM Patch"
+            preview.insert("end", f"{number}. {item.row.case.name}　{item.iterations} 步　{start}\n    {item.case_out}\n\n")
+        preview.configure(state="disabled")
+        accepted = False
+        core_count = tk.StringVar(value=str(self.processors))
+
+        def start() -> None:
+            nonlocal accepted
+            try:
+                processors = positive_integer(core_count.get().strip())
+                if processors > (os.cpu_count() or 1):
+                    raise ValueError(f"本机最多可选 {os.cpu_count() or 1} 核。")
+            except ValueError:
+                messagebox.showerror("求解核数有误", f"请输入 1 至 {os.cpu_count() or 1} 的整数。", parent=dialog)
+                return
+            self.processors = processors
+            accepted = True
+            dialog.destroy()
+
+        controls = ttk.Frame(frame)
+        controls.pack(fill="x", pady=(12, 0))
+        ttk.Label(controls, text="求解核数").pack(side="left")
+        ttk.Entry(controls, textvariable=core_count, width=6, justify="center").pack(side="left", padx=(8, 0))
+        ttk.Button(controls, text="启动 Fluent 并运行", command=start, style="Primary.TButton").pack(side="right")
+        ttk.Button(controls, text="取消", command=dialog.destroy).pack(side="right", padx=(0, 6))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        self.root.wait_window(dialog)
+        return accepted
+
+    def run_worker(self, rows: list[ReadyRow]) -> None:
+        def report(index: int, status: str, message: str) -> None:
+            self.events.put((index, status, message))
+
+        try:
+            from solver_batch import BatchJob, run_batch
+
+            jobs = [BatchJob(item.case_out, item.data_out, 0, item.case_out.parent, item.stem,
+                             item.row.route.model, post_only=True) if item.post_only else
+                    BatchJob(item.row.case, item.row.data, item.iterations, item.case_out.parent,
+                             item.stem, item.row.route.model) for item in rows]
+            if self.post_options.selected:
+                warned = set()
+                completed = 0
+
+                def post_report(index, status, message):
+                    if status == "post_warning":
+                        warned.add(index)
+                    report(index, status, message)
+
+                def after_save(index, solver, case, data, transcript):
+                    nonlocal completed
+                    post_report(index, "post_running", f"后处理 {case.name}")
+
+                    def module_report(_key, _status, message):
+                        post_report(index, "post_running", message)
+
+                    folder, succeeded, failed = process_saved_case(
+                        solver, case, data, self.post_options, transcript, module_report)
+                    message = f"生成 {succeeded} 项，待检查 {failed} 项\n{folder}"
+                    post_report(index, "post_warning" if failed else "post_saved", message)
+                    completed += not failed
+
+                run_batch(jobs, post_report, processors=self.processors, after_save=after_save)
+                suffix = f"后处理成功 {completed} 项，待检查 {len(warned)} 项。"
+            else:
+                run_batch(jobs, report, processors=self.processors)
+                suffix = ""
+        except Exception as error:
+            report(-1, "batch_error", str(error) or type(error).__name__)
+        else:
+            report(-1, "batch_done", f"批次结束。{suffix or f'保存了 {len(rows)} 组 Case/Data。'}")
+
+    def handle_events(self) -> None:
+        try:
+            while True:
+                index, status, message = self.events.get_nowait()
+                if index >= 0:
+                    item = self.ready[index]
+                    item.row.message = message
+                    if status in {"running", "saved", "error", "post_running", "post_saved", "post_warning"}:
+                        item.row.state = status
+                    if status == "saved":
+                        try:
+                            self.completion_log.record(item.case_out, item.data_out, item.signature)
+                        except OSError as error:
+                            item.row.message += f"（结果已落盘，批跑记录写入失败：{error}）"
+                if status in {"batch_done", "batch_error"}:
+                    self.running = False
+                self.notice.set(message)
+                self.render()
+                if status == "batch_error":
+                    messagebox.showerror("批跑已停止", message, parent=self.root)
+        except queue.Empty:
+            pass
+        self.root.after(120, self.handle_events)
+
+    def close(self) -> None:
+        if self.running:
+            messagebox.showinfo("批跑中", "请等当前批次结束后再关闭窗口。", parent=self.root)
+            return
+        self.root.destroy()
+
+
+def main() -> None:
+    root = tk.Tk()
+    state_dir = Path(os.environ.get("LOCALAPPDATA", Path(__file__).parent))
+    BatchWindow(root, CompletionLog(state_dir / "FluentBatchQueue" / "completed"))
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

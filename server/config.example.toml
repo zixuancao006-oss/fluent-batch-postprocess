@@ -1,0 +1,40 @@
+# 复制为 config.toml 后，按服务器上的实际目录修改。
+# 路径相对 config.toml 所在目录，亦可直接填写绝对路径。
+# Linux 示例 '/scratch/my-project/input/run-a.cas.h5'
+# Windows 示例 'D:/my-project/input/run-a.cas.h5'
+
+[batch]
+max_sessions = 2
+core_budget = 12
+log_dir = 'logs'
+
+[[jobs]]
+case = 'input/run-a.cas.h5'
+# 没有 data 时重新初始化。FGM 按 Case 设置 Patch 全流体区。
+# PDF 表的原始位置在服务器上找不到时可指定从原算例迁移的表。
+# pdf_table = 'input/run-a-combustion-table.pdf'
+output_folder = 'results/run-a'
+output_name = 'run-a-FGM-iter1500'
+iterations = 1500
+processors = 8
+modules = ['outlet_csv', 'outlet_plot', 'history_plot']
+
+[[jobs]]
+case = 'input/run-b.cas.h5'
+data = 'input/run-b.dat.h5'
+output_folder = 'results/run-b'
+output_name = 'run-b-continue1000'
+iterations = 1000
+processors = 4
+modules = ['outlet_csv', 'centerline_csv', 'centerline_plot']
+
+# 已有 Case/Data 时，可把下面一段复制到队列末尾并去掉每行开头的 #。
+# 仅后处理结果位于输入 Case 旁的 <Case名>-post 目录。
+# [[jobs]]
+# case = 'saved/run-c.cas.h5'
+# data = 'saved/run-c.dat.h5'
+# post_only = true
+# processors = 2
+# modules = ['wall_csv', 'comparison_plot']
+# wall_reference = 'references/experiment_wall.csv'
+# outlet_reference = 'references/experiment_outlet.json'
