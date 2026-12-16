@@ -18,6 +18,7 @@ from portable import available_cpus, discover_cases, find_fluent, open_folder, p
 from run_outputs import MissingRunInput, RunOutputs, read_run_manifest
 from postprocess_batch import PostOptions, post_completed, process_saved_case, result_directory
 from solver_batch import IterationControl
+from windows_fluent_gui import WindowsFluentWindow
 
 
 FONT = "Microsoft YaHei UI"
@@ -127,6 +128,7 @@ class BatchWindow:
         self.output_options = RunOutputs()
         self.show_fluent_gui = os.name == "nt"
         self.batch_show_fluent_gui = self.show_fluent_gui
+        self.native_window = None
         self.iteration_control = IterationControl()
         self.fluent_path = None
         self.output_root = None
@@ -137,7 +139,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v3.2")
+        root.title("Fluent 批处理与后处理 v3.2.1")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -409,9 +411,18 @@ class BatchWindow:
         self.pause_button.grid(row=0, column=2, sticky="ne", padx=(8, 0))
         self.stop_button = ttk.Button(status, text="停止迭代并保存", command=self.stop_iterations)
         self.stop_button.grid(row=0, column=3, sticky="ne", padx=(6, 0))
+        self.native_window_button = ttk.Button(status, text="显示 Fluent 窗口", command=self.show_running_fluent)
+        if os.name == "nt":
+            self.native_window_button.grid(row=0, column=4, sticky="ne", padx=(6, 0))
         self.update_iteration_buttons()
 
+    def show_running_fluent(self) -> None:
+        window = self.native_window
+        if window is None or not window.reveal():
+            self.notice.set("当前没有可切换的 Fluent 窗口。确认已启动原生窗口模式，或等待 Fluent 启动完成。")
+
     def update_iteration_buttons(self) -> None:
+        self.native_window_button.state(["!disabled"] if self.native_window is not None else ["disabled"])
         active, state = self.iteration_control.status()
         enabled = active and state != "stop"
         label = {"pause": "取消暂停", "paused": "继续"}.get(state, "暂停")
@@ -948,7 +959,6 @@ class BatchWindow:
         self.locked_rows = {id(row) for row in self.rows}
         self.next_wave = []
         self.ready = ready_rows
-        self.batch_show_fluent_gui = self.show_fluent_gui
         self.iteration_control = IterationControl()
         self.running = True
         self.notice.set(f"正在准备 Fluent，待处理 {len(ready_rows)} 个算例。")
@@ -966,8 +976,11 @@ class BatchWindow:
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text=f"待处理 {len(rows)} 项，勾选 {len(self.post_options.selected)} 个后处理输出。将启动独立 Fluent 会话并占用许可证，不重写原 Case。",
                   wraplength=750).pack(anchor="w", pady=(0, 10))
-        if self.show_fluent_gui and any(not item.post_only for item in rows):
-            ttk.Label(frame, text="Fluent 窗口可看迭代、残差和 Case 中启用的 Report Plots。求解时请勿关闭窗口或手动改设置。",
+        solve = any(not item.post_only for item in rows)
+        show_gui = tk.BooleanVar(value=solve and self.show_fluent_gui)
+        if solve:
+            ttk.Checkbutton(frame, variable=show_gui, text="本轮使用 Fluent 原生窗口（取消勾选则后台运行）").pack(anchor="w")
+            ttk.Label(frame, text="用批处理窗口下方的「显示 Fluent 窗口」切回迭代和监控曲线。",
                       wraplength=750).pack(anchor="w", pady=(0, 8))
         preview = tk.Text(frame, wrap="word", height=10, font=(FONT, 10), foreground=INK, padx=10, pady=8)
         preview.pack(fill="both", expand=True)
@@ -994,6 +1007,7 @@ class BatchWindow:
                 messagebox.showerror("求解核数有误", f"请输入 1 至 {cpu_limit} 的整数。", parent=dialog)
                 return
             self.processors = processors
+            self.batch_show_fluent_gui = show_gui.get()
             accepted = True
             dialog.destroy()
 
@@ -1009,6 +1023,18 @@ class BatchWindow:
 
     def run_worker(self, rows: list[ReadyRow]) -> None:
         artifacts = set()
+        self.native_window = None
+
+        def on_solver_started(solver, mode):
+            self.native_window = None
+            if os.name != "nt" or mode != "gui":
+                return
+            window = WindowsFluentWindow(solver.connection_properties.cortex_pid)
+            if not window.wait_until_showing():
+                raise RuntimeError("已连接 Fluent，但在当前 Windows 桌面未检测到它的窗口，未开始迭代。"
+                                   "请在服务器上手动打开 Fluent 确认能显示，再从同一桌面运行批处理；如需后台，请明确取消本轮原生窗口选项。")
+            self.native_window = window
+            report(-1, "info", "已检测到 Fluent 原生窗口。可点「显示 Fluent 窗口」查看。")
         def report(index: int, status: str, message: str) -> None:
             if status=="artifact_warning":
                 artifacts.add(index)
@@ -1046,15 +1072,18 @@ class BatchWindow:
                     completed += not failed
 
                 stopped = run_batch(jobs, post_report, processors=self.processors, fluent_path=self.fluent_path,
-                                    ui_mode=mode, after_save=after_save, control=self.iteration_control)
+                                    ui_mode=mode, after_save=after_save, control=self.iteration_control,
+                                    on_solver_started=on_solver_started)
                 suffix = f"后处理成功 {completed} 项，待检查 {len(warned)} 项。"
             else:
                 stopped = run_batch(jobs, report, processors=self.processors, fluent_path=self.fluent_path,
-                                    ui_mode=mode, control=self.iteration_control)
+                                    ui_mode=mode, control=self.iteration_control, on_solver_started=on_solver_started)
                 suffix = ""
         except Exception as error:
+            self.native_window = None
             report(-1, "batch_error", str(error) or type(error).__name__)
         else:
+            self.native_window = None
             if stopped:
                 report(-1, "batch_stopped", "已停止本轮，后续和追加的 Case 均未启动。选中已停止行可查看保存路径。")
                 return

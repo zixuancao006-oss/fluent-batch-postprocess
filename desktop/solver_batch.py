@@ -430,7 +430,8 @@ def _startup_workspace(report: Report):
 def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
               after_save: AfterSave | None = None, ui_mode: str | None = None,
               fluent_path: Path | str | None = None,
-              control: IterationControl | None = None) -> bool:
+              control: IterationControl | None = None,
+              on_solver_started: Callable[[object, str], None] | None = None) -> bool:
     """Validate then run each steady case. Return true if the user stopped the queue."""
     import ansys.fluent.core as pyfluent
 
@@ -489,6 +490,8 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                             start_transcript=False,
                         )
                         session.callback(solver.exit)
+                        if on_solver_started is not None:
+                            on_solver_started(solver, launch_ui)
                         previous = kind
 
                     if job.post_only:

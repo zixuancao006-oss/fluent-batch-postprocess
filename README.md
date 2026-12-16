@@ -8,7 +8,7 @@
 | Linux 桌面操作 | [桌面版说明](desktop/使用说明.md)，使用 Tk 图形界面 |
 | 无人值守 Windows 服务器或 Linux 单节点 | [服务器版说明](server/服务器版使用说明.md)，使用 TOML |
 
-v3.2：Windows 图形版求解时默认显示 Fluent 原生窗口。切到 Fluent 看控制台迭代、残差，以及 Case 中已启用的 Report Plots；可在「运行与保存」切回后台。详见 [运行和监控说明](REPORTS-V3.md#v32运行时显示-fluent-窗口)。
+v3.2.1：Windows 图形版求解时默认显示 Fluent 原生窗口。切到 Fluent 看控制台迭代、残差，以及 Case 中已启用的 Report Plots；启动确认框可明确切换前台/后台，运行中可点「显示 Fluent 窗口」。详见 [运行和监控说明](REPORTS-V3.md#v32运行时显示-fluent-窗口)。
 
 ## 首次启动
 
