@@ -151,7 +151,7 @@ def _load_job(spec, base, available_modules, outputs=RunOutputs(), output_root=N
     return ParallelJob(job=job, processors=processors, post=post)
 
 
-def _preflight(config):
+def _preflight(config, *, reports_beside_case=False):
     from postprocess_engine import MODULES
     from solver_batch import _case_setup, _check_inputs
 
@@ -188,6 +188,9 @@ def _preflight(config):
     jobs = []
     for index, spec in enumerate(specs, 1):
         try:
+            if reports_beside_case and not spec.get("post_only", False):
+                spec = {**spec, "outputs": {**spec.get("outputs", {}), "monitors": True,
+                                            "monitor_names": [], "reports_beside_case": True}}
             queued = _load_job(spec, config.parent, available_modules, outputs, output_root)
             if queued.processors > budget:
                 raise ValueError(f"processors={queued.processors} 超出批次核心预算 {budget}")
@@ -294,6 +297,8 @@ def main(argv=None):
     action.add_argument("--discover-cases", type=Path, metavar="DIR", help="从目录生成可检查的队列，不启动 Fluent")
     action.add_argument("--doctor", action="store_true", help="自动查找当前机器上的 Fluent，不启动 Fluent")
     parser.add_argument("--output", type=Path, help="--discover-cases 生成的 TOML；不覆盖")
+    parser.add_argument("--reports-beside-case", action="store_true",
+                        help="本次队列自动识别并保存全部启用的 Report Files 到各自 Case 同级")
     args = parser.parse_args(argv)
     if args.list_modules:
         from postprocess_engine import MODULES
@@ -320,7 +325,7 @@ def main(argv=None):
     os.environ["MPLBACKEND"] = "Agg"
     config = args.config.expanduser().resolve()
     try:
-        jobs, max_sessions, budget, log_dir, fluent_path, ui_mode = _preflight(config)
+        jobs, max_sessions, budget, log_dir, fluent_path, ui_mode = _preflight(config, reports_beside_case=args.reports_beside_case)
     except Exception as exc:
         print(f"预检失败：{exc}", file=sys.stderr)
         return 2

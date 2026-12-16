@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 from shutil import copy2, copyfileobj, which
 from subprocess import run, TimeoutExpired
+from uuid import uuid4
 
 
 @dataclass(frozen=True)
@@ -22,9 +23,10 @@ class RunOutputs:
     video: bool = True
     fps: int = 12
     transcript: bool = False
+    reports_beside_case: bool = True
 
     def __post_init__(self):
-        for f in ("monitors", "animations", "video", "transcript"):
+        for f in ("monitors", "animations", "video", "transcript", "reports_beside_case"):
             if type(getattr(self, f)) is not bool:
                 raise ValueError(f"{f} 必须是布尔值。")
         for f in ("monitor_names", "animation_names"):
@@ -241,6 +243,22 @@ def _make_video(folder: Path, fps: int) -> str | None:
     return None
 
 
+def _copy_report(src: Path, dst: Path) -> None:
+    # Exclusive create, even across drives. Never truncate an earlier run.
+    with dst.open("xb") as stream:
+        try:
+            with src.open("rb") as original:
+                copyfileobj(original, stream, length=1024*1024)
+        except BaseException:
+            stream.close()
+            dst.unlink(missing_ok=True)
+            raise
+
+
+def _report_label(value: str) -> str:
+    return re.sub(r"[^\w.-]+", "-", value).strip(" ._-")[:48] or "report"
+
+
 def publish_run(job, target: Path, stage: Path, report_map, sequence_map, warnings,
                 *, input_case: dict, input_data, pdf: Path | None, iteration_count: int, solver_info: dict | None = None) -> Path:
     """Publish optional small outputs under a unique run directory after Data."""
@@ -248,17 +266,29 @@ def publish_run(job, target: Path, stage: Path, report_map, sequence_map, warnin
     out.mkdir()  # Never overwrite a previous manifest or monitor folder.
     files, selected_reports = [], []
     if job.outputs.monitors:
+        token = uuid4().hex[:12] if job.outputs.reports_beside_case else None
         for item in report_map:
             if not item["selected"]:
                 continue
             picked = sorted(p for p in stage.glob(item["stem"]+"*.out") if p.is_file() and p.stat().st_size)
             plot = dict(item)
             plot["files"] = []
+            plot["case_side_files"] = []
             if picked:
-                (out/"monitors").mkdir(exist_ok=True)
                 for p in picked:
+                    if token:
+                        dest = job.case.parent / (
+                            f"{_report_label(job.stem)}--{token}--{item['stem']}--"
+                            f"{_report_label(item['name'])}{p.stem[len(item['stem']):]}.out")
+                        try:
+                            _copy_report(p, dest)
+                        except OSError:
+                            warnings.append(f"无法把 {item['name']} 保存到 Case 同级，已改存本次归档。")
+                        else:
+                            plot["case_side_files"].append(rel(dest, out) or str(dest.resolve()))
+                    (out/"monitors").mkdir(exist_ok=True)
                     dest = out/"monitors"/p.name
-                    copy2(p,dest)
+                    copy2(p, dest)
                     plot["files"].append(dest.relative_to(out).as_posix())
                 files.extend(plot["files"])
             else:

@@ -7,12 +7,12 @@ import queue
 import re
 import threading
 import tkinter as tk
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from tkinter import filedialog, messagebox, ttk
 
-from queue_paths import Route, portable_route
+from queue_paths import Route, paper_case_labels, portable_route
 from portable import available_cpus, discover_cases, find_fluent, open_folder, preferences_dir
 from run_outputs import MissingRunInput, RunOutputs, read_run_manifest
 from postprocess_batch import PostOptions, post_completed, process_saved_case, result_directory
@@ -44,6 +44,7 @@ class CaseRow:
     variant: str = ""
     extra: str = ""
     post_only: bool = False
+    report_beside: bool | None = None
     state: str = ""
     message: str = ""
 
@@ -172,6 +173,7 @@ class BatchWindow:
         path=tk.StringVar(value=str(self.fluent_path or "")); dest=tk.StringVar(value=str(self.output_root or ""))
         monitors=tk.BooleanVar(value=opt.monitors); animations=tk.BooleanVar(value=opt.animations)
         transcript=tk.BooleanVar(value=opt.transcript);video=tk.BooleanVar(value=opt.video)
+        beside=tk.BooleanVar(value=opt.reports_beside_case)
         mon_names=tk.StringVar(value="、".join(opt.monitor_names))
         anim_names=tk.StringVar(value="、".join(opt.animation_names))
         frequency=tk.StringVar(value=str(opt.animation_every));fps=tk.StringVar(value=str(opt.fps))
@@ -193,6 +195,7 @@ class BatchWindow:
         ttk.Checkbutton(frame,text="保存 Case 已定义的动画帧",variable=animations).grid(row=5,column=0,columnspan=3,sticky="w")
         ttk.Checkbutton(frame,text="有 FFmpeg 时生成 MP4",variable=video).grid(row=9,column=0,columnspan=3,sticky="w")
         ttk.Checkbutton(frame,text="保留 Fluent transcript / 残差源文件",variable=transcript).grid(row=10,column=0,columnspan=3,sticky="w")
+        ttk.Checkbutton(frame,text="Report Files 保存到各自 Case 同级（全队列默认）",variable=beside).grid(row=11,column=0,columnspan=3,sticky="w")
         def check():
             try:
                 found=find_fluent(path.get().strip() or None)
@@ -206,7 +209,8 @@ class BatchWindow:
             try:
                 new=RunOutputs(monitors=monitors.get(),monitor_names=tuple(x.strip() for x in re.split(r"[、,，]",mon_names.get()) if x.strip()),
                                animations=animations.get(),animation_names=tuple(x.strip() for x in re.split(r"[、,，]",anim_names.get()) if x.strip()),
-                               animation_every=int(frequency.get()),video=video.get(),fps=int(fps.get()),transcript=transcript.get())
+                               animation_every=int(frequency.get()),video=video.get(),fps=int(fps.get()),transcript=transcript.get(),
+                               reports_beside_case=beside.get())
             except ValueError as exc:
                 messagebox.showerror("设置有误",str(exc),parent=dialog)
                 return
@@ -220,7 +224,7 @@ class BatchWindow:
             self.save_preferences()
             dialog.destroy()
             self.render()
-        buttons=ttk.Frame(frame);buttons.grid(row=11,column=0,columnspan=3,sticky="e",pady=(12,0))
+        buttons=ttk.Frame(frame);buttons.grid(row=12,column=0,columnspan=3,sticky="e",pady=(12,0))
         ttk.Button(buttons,text="检查本机",command=check).pack(side="left",padx=5)
         ttk.Button(buttons,text="取消",command=dialog.destroy).pack(side="left",padx=5)
         ttk.Button(buttons,text="应用",command=commit,style="Primary.TButton").pack(side="left")
@@ -321,6 +325,7 @@ class BatchWindow:
         self.import_folder_button = ttk.Button(toolbar, text="导入文件夹…", command=self.choose_case_folder)
         self.import_folder_button.grid(row=0,column=8,padx=(6,0),sticky="w")
 
+        ttk.Button(toolbar, text="批量设置…", command=self.edit_batch).grid(row=0,column=9,padx=(6,0))
         table = ttk.Frame(queue_card, style="Card.TFrame")
         table.grid(row=1, column=0, sticky="nsew")
         table.columnconfigure(0, weight=1)
@@ -458,6 +463,77 @@ class BatchWindow:
             self.rows[index], self.rows[new_index] = self.rows[new_index], self.rows[index]
             self.render(new_index)
 
+    def report_options(self, row: CaseRow) -> RunOutputs:
+        if row.report_beside is None:
+            return self.output_options
+        return replace(self.output_options, reports_beside_case=row.report_beside,
+                       monitors=True if row.report_beside else self.output_options.monitors,
+                       monitor_names=() if row.report_beside else self.output_options.monitor_names)
+
+    def edit_batch(self) -> None:
+        if self.running:
+            return
+        rows = [row for row in self.rows if not row.post_only]
+        if not rows:
+            messagebox.showinfo("批量设置", "请先添加待求解 Case。", parent=self.root)
+            return
+        window = tk.Toplevel(self.root)
+        window.title(f"批量设置：{len(rows)} 个待求解 Case")
+        window.transient(self.root)
+        window.grab_set()
+        panel = ttk.Frame(window, padding=16)
+        panel.pack(fill="both", expand=True)
+        iterations = tk.StringVar()
+        ttk.Label(panel, text="统一迭代数（留空不改）").grid(row=0, column=0, sticky="w")
+        ttk.Entry(panel, textvariable=iterations, width=14).grid(row=0, column=1, padx=8)
+        report_mode = tk.StringVar(value="保持现有")
+        ttk.Label(panel, text="监控文件").grid(row=1, column=0, sticky="w", pady=8)
+        ttk.Combobox(panel, textvariable=report_mode, state="readonly", width=25,
+                     values=("保持现有", "自动保存全部到各自 Case 同级", "保存到本次结果归档", "使用全局默认")).grid(row=1,column=1)
+        tags = {id(row): paper_case_labels(row.case).get("pressure") for row in rows}
+        all_rows = "全部"
+        pressure = tk.StringVar(value=all_rows)
+        pressures = sorted({tag for tag in tags.values() if tag}, key=lambda tag: int(tag[:-2]))
+        ttk.Label(panel, text="应用范围（按论文命名识别）").grid(row=2,column=0,sticky="w")
+        ttk.Combobox(panel,textvariable=pressure,values=(all_rows,*pressures),state="readonly").grid(row=2,column=1,sticky="ew")
+        table_path = tk.StringVar()
+        def choose_table():
+            selected = filedialog.askopenfilename(parent=window,title="选择所选压力的原配 Fluent PDF 表",
+                                                   filetypes=[("Fluent PDF table","*.pdf *.pdf.gz")])
+            if selected:
+                table_path.set(selected)
+        ttk.Label(panel, text="同压力 FGM PDF（留空不改）").grid(row=3,column=0,sticky="w",pady=8)
+        ttk.Entry(panel,textvariable=table_path,width=30).grid(row=3,column=1,sticky="ew")
+        ttk.Button(panel,text="选择…",command=choose_table).grid(row=3,column=2,padx=5)
+        def apply():
+            try:
+                count = positive_integer(iterations.get().strip()) if iterations.get().strip() else None
+            except ValueError as exc:
+                messagebox.showerror("批量设置", str(exc), parent=window)
+                return
+            group = [row for row in rows if pressure.get() == all_rows or tags[id(row)] == pressure.get()]
+            pdf = Path(table_path.get().strip()).expanduser() if table_path.get().strip() else None
+            if pdf is not None:
+                if pressure.get() == all_rows or not pdf.is_file() or not pdf.name.casefold().endswith((".pdf",".pdf.gz")):
+                    messagebox.showerror("FGM PDF", "请限定一个绝压分组，并选择该绝压的原配 Fluent PDF 表。", parent=window)
+                    return
+                if not messagebox.askyesno("核对 FGM 表", f"把以下表应用到 {len(group)} 个标记为 {pressure.get()} 的 Case？\n{pdf.name}\n请确认它确实是这些 Case 的原配表；名称不会验证建表压力。", parent=window):
+                    return
+            modes = {"自动保存全部到各自 Case 同级": True, "保存到本次结果归档": False, "使用全局默认": None}
+            for row in group:
+                if pdf is not None:
+                    row.pdf_table = pdf
+                if count is not None:
+                    row.iterations = count
+                if report_mode.get() in modes:
+                    row.report_beside = modes[report_mode.get()]
+                row.state = row.message = ""
+            window.destroy()
+            self.render()
+            self.notice.set(f"已对 {len(group)} 个待求解 Case 应用设置，未修改 Case。")
+        ttk.Button(panel, text="应用到所选范围", command=apply).grid(row=4,column=1,sticky="e")
+        ttk.Button(panel, text="取消", command=window.destroy).grid(row=4,column=0,sticky="e")
+
     def edit_case(self) -> None:
         index = self.selected_index()
         if index is None or self.running:
@@ -475,9 +551,9 @@ class BatchWindow:
         ttk.Label(panel, text=row.case.name, style="Muted.TLabel", wraplength=550).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
         values: dict[str, tk.StringVar] = {}
         mode = tk.StringVar(value="仅后处理" if row.post_only else "稳态求解")
-        ttk.Label(panel, text="运行方式").grid(row=10, column=0, sticky="w", pady=4)
+        ttk.Label(panel, text="运行方式").grid(row=11, column=0, sticky="w", pady=4)
         ttk.Combobox(panel, textvariable=mode, values=("稳态求解", "仅后处理"), state="readonly").grid(
-            row=10, column=1, sticky="ew", pady=4)
+            row=11, column=1, sticky="ew", pady=4)
         initial_values: dict[str, str] = {}
         conflicted_grid = any("不一致" in issue and "网格" in issue for issue in row.route.issues)
         conflicted_pressure = any("不一致" in issue and "压力" in issue for issue in row.route.issues)
@@ -525,6 +601,11 @@ class BatchWindow:
                 values["pdf_table"].set(selected)
         ttk.Button(panel,text="选择…",command=choose_pdf).grid(row=10,column=2,padx=(6,0))
 
+        report_modes = {"使用全局默认": None, "自动保存全部到 Case 同级": True, "保存到本次结果归档": False}
+        report_mode = tk.StringVar(value=next(label for label, val in report_modes.items() if val is row.report_beside))
+        ttk.Label(panel, text="监控文件").grid(row=12,column=0,sticky="w")
+        ttk.Combobox(panel,textvariable=report_mode,values=tuple(report_modes),state="readonly").grid(row=12,column=1,sticky="ew")
+
         def save() -> None:
             cleaned = {field: value.get().strip() for field, value in values.items()}
             try:
@@ -533,6 +614,7 @@ class BatchWindow:
                 messagebox.showerror("迭代数有误", str(error), parent=window)
                 return
             row.iterations = iterations
+            row.report_beside = report_modes[report_mode.get()]
             row.post_only = mode.get() == "仅后处理"
             row.data = Path(cleaned["data"]) if cleaned["data"] else None
             row.folder = Path(cleaned["folder"]) if cleaned["folder"] else None
@@ -547,8 +629,8 @@ class BatchWindow:
 
         buttons = ttk.Frame(panel)
         ttk.Label(panel, text="求解默认从头算。仅后处理默认读取 Case 旁的同名 Data。", style="Muted.TLabel").grid(
-            row=11, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        buttons.grid(row=12, column=0, columnspan=3, sticky="e", pady=(12, 0))
+            row=13, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        buttons.grid(row=14, column=0, columnspan=3, sticky="e", pady=(12, 0))
         ttk.Button(buttons, text="取消", command=window.destroy).pack(side="left", padx=(0, 6))
         ttk.Button(buttons, text="应用", style="Primary.TButton", command=save).pack(side="left")
         window.bind("<Escape>", lambda _event: window.destroy())
@@ -621,12 +703,15 @@ class BatchWindow:
             stem = f"{row.route.stem}-iter{iterations}"
             case_out = row.case
             data_out = folder / f"{stem}.dat.h5"
+            report_options = self.report_options(row)
             signature = [file_stamp(row.case), file_stamp(row.data) if row.data else None,
-                         iterations, self.output_options.monitors, list(self.output_options.monitor_names),
+                         iterations, report_options.monitors, list(report_options.monitor_names),
                          self.output_options.animations, list(self.output_options.animation_names),
                          self.output_options.animation_every, self.output_options.transcript,
                          self.output_options.video, self.output_options.fps,
                          file_stamp(row.pdf_table) if row.pdf_table else None]
+            if report_options.monitors and report_options.reports_beside_case:
+                signature.append("reports-beside-case-v3")
             ready = ReadyRow(row, iterations, stem, case_out, data_out, signature)
             if self.completion_log.matches(case_out, data_out, signature):
                 if not post_completed(case_out, data_out, self.post_options):
@@ -814,7 +899,7 @@ class BatchWindow:
             jobs = [BatchJob(item.case_out, item.data_out, 0, item.data_out.parent, item.stem,
                              "", post_only=True, pdf_table=item.row.pdf_table) if item.post_only else
                     BatchJob(item.row.case, item.row.data, item.iterations, item.data_out.parent,
-                             item.stem, "", pdf_table=item.row.pdf_table, outputs=self.output_options)
+                             item.stem, "", pdf_table=item.row.pdf_table, outputs=self.report_options(item.row))
                     for item in rows]
             if self.post_options.selected:
                 warned = set()

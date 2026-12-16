@@ -33,3 +33,6 @@ Fluent_Results/
 ## 验证
 
 安装依赖后，在项目根目录执行 `python -m unittest discover -s tests -v`。测试模拟 Fluent 会话，覆盖 Data-only、原文件保护、结果重开、监控匹配、跨机发现和队列。安装 FFmpeg 时也验证真实的 MP4 转换；测试不代替带许可证的 Fluent 求解。
+
+
+- [v3：Report Files 同 Case 保存、批量设置与服务器升级](REPORTS-V3.md)

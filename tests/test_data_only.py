@@ -87,7 +87,7 @@ class BatchTests(unittest.TestCase):
     def setUp(self):
         self.work=tempfile.TemporaryDirectory()
         self.addCleanup(self.work.cleanup)
-        self.directory=Path(self.work.name)
+        self.directory=Path(self.work.name).resolve()
         self.case=self.directory/"original.cas.h5"
         self.case.write_bytes(b"arbitrary original case bytes; not opened by simulator")
         self.stage=self.directory/"staged";self.stage.mkdir()
@@ -97,7 +97,7 @@ class BatchTests(unittest.TestCase):
         original=self.case.read_bytes()
         solver=FakeFluent()
         out=RunOutputs(animations=True,animation_names=("Temperature frames",),
-                       monitor_names=("co-lookup",),transcript=True,video=False,animation_every=2)
+                       monitor_names=("co-lookup",),transcript=True,video=False,animation_every=2,reports_beside_case=False)
         branch=self.directory/"archive";branch.mkdir()
         job=sb.BatchJob(self.case,None,3,branch,"batch-result","",outputs=out)
         status=sb._run_one(solver,job,self.setup,self.stage,lambda *a:None,0,"242")
@@ -124,6 +124,52 @@ class BatchTests(unittest.TestCase):
         relocated.write_bytes(b"x"*len(original))  # Same size, wrong Case.
         with self.assertRaises(FileNotFoundError):
             read_run_manifest(run/"run.json",case_override=relocated)
+
+    def test_reports_beside_case_with_windows_paths_and_no_overwrite(self):
+        old = self.directory / "old.out"
+        old.write_text("old results")
+        fs = FakeFluent(graph=False)
+        fs.reports["fgm output"].file_name.set_state(r"F:\work\old.out")
+        for stem in ("job-a", "job-b"):
+            archive = self.directory / "central"
+            archive.mkdir(exist_ok=True)
+            stage = self.directory / f"stage-{stem}"
+            stage.mkdir()
+            job = sb.BatchJob(self.case, None, 3, archive, stem, "", outputs=RunOutputs())
+            self.assertEqual(sb._run_one(fs, job, self.setup, stage, lambda *a:None, 0), [])
+            run = archive / f"{stem}-run"
+            manifest = json.loads((run/"run.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["monitor_reports"]), 2)
+            files = [(run / name).resolve() for report in manifest["monitor_reports"] for name in report["case_side_files"]]
+            self.assertEqual(len(manifest["output_files"]), 2)
+            self.assertTrue(all((run / name).is_file() for name in manifest["output_files"]))
+            self.assertTrue(all(p.parent == self.directory and p.is_file() for p in files))
+            self.assertEqual(len(list(stage.glob("*.out"))), 2)
+        self.assertEqual(len(list(self.directory.glob("job-*.out"))), 4)
+        self.assertEqual(old.read_text(), "old results")
+
+    def test_unwritable_case_folder_falls_back_to_archive(self):
+        job = sb.BatchJob(self.case, None, 2, self.directory, "fallback", "", outputs=RunOutputs())
+        with patch("run_outputs._copy_report", side_effect=PermissionError("read only")):
+            issues = sb._run_one(FakeFluent(graph=False), job, self.setup, self.stage, lambda *a:None, 0)
+        self.assertEqual(len(issues), 2)
+        run = self.directory/"fallback-run"
+        self.assertEqual(len(list((run/"monitors").glob("*.out"))), 2)
+        self.assertTrue((self.directory/"fallback.dat.h5").is_file())
+
+    def test_paper_labels_do_not_override_case_physics(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("queue_paths", ROOT/"desktop"/"queue_paths.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        tag = "D03_M6_P60000Pa_CM_B45"
+        case = self.directory / tag / (tag + ".cas.h5")
+        info = mod.paper_case_labels(case)
+        self.assertEqual(info, dict(pressure="60000Pa",secondary="M6",variant="D03 / CM / B45"))
+        self.assertEqual(mod.portable_route(case).stem, tag)
+        self.assertEqual(mod.paper_case_labels(case.with_name("B01_M1_P80000Pa_CM_B30.cas.h5")), {})
+        self.assertEqual(mod.paper_case_labels(self.directory/"E01_P101325Pa_CM_TBD.cas.h5"), {})
 
     def test_default_no_animation_and_no_monitor_when_off(self):
         fs=FakeFluent()

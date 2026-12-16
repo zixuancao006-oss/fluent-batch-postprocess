@@ -301,10 +301,31 @@ def resolve(
     return Route(grid, model, pressure, secondary, variant, extra, folder, stem, tuple(issues), candidate_folders)
 
 
+PAPER = re.compile(r"([A-D]\d{2})_(M[0-6])_P(\d+)Pa_(CM|CV)_B(\d{1,3})", re.I)
+
+
+def paper_case_labels(case: Path) -> dict[str, str]:
+    """Recognize the paper's exact folder/file convention as labels, not solver settings."""
+    file_tag = PAPER.fullmatch(_case_stem(case))
+    folder_tag = PAPER.fullmatch(case.parent.name)
+    if file_tag and folder_tag and file_tag[0].casefold() != folder_tag[0].casefold():
+        return {}
+    found = file_tag or folder_tag
+    if not found:
+        return {}
+    case_id, model, pressure, mode, split = found.groups()
+    if int(pressure) <= 0 or not 0 <= int(split) <= 100:
+        return {}
+    return dict(pressure=f"{pressure}Pa", secondary="无" if model.upper() == "M0" else model.upper(),
+                variant=f"{case_id.upper()} / {mode.upper()} / B{split}")
+
+
 def portable_route(case: Path, *, folder: Path | None = None, **labels) -> Route:
     """Use a per-Case folder by default. Naming labels never block a solve."""
     case = Path(case)
-    base = resolve(case, folder=case.parent, **labels)
+    inferred = paper_case_labels(case)
+    merged = {**inferred, **{key: val for key, val in labels.items() if val}}
+    base = resolve(case, folder=case.parent, **merged)
     destination = Path(folder).expanduser() if folder else case.parent / "Fluent_Results"
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", _case_stem(case)).strip(" .")
     if not cleaned or re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", cleaned, re.I):
