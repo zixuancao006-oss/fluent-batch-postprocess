@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import queue
+import socket
 import re
 import threading
 import tkinter as tk
@@ -117,8 +118,11 @@ class BatchWindow:
         self.running = False
         self.refresh_id: str | None = None
         self.ready: list[ReadyRow] = []
+        self.next_wave: list[ReadyRow] = []
+        self.locked_rows: set[int] = set()
         self.default_iterations = tk.StringVar(value="500")
-        self.processors = min(4, available_cpus())
+        self.default_processors = min(4, available_cpus())
+        self.processors = self.default_processors
         self.output_options = RunOutputs()
         self.fluent_path = None
         self.output_root = None
@@ -129,7 +133,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理")
+        root.title("Fluent 批处理与后处理 v3.1")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -148,21 +152,30 @@ class BatchWindow:
             out = obj.get("outputs", {})
             out = {**out, **{key:tuple(out.get(key, ())) for key in ("monitor_names","animation_names")}}
             self.output_options = RunOutputs(**out)
-            self.processors = max(1,min(available_cpus(),int(obj.get("processors",self.processors))))
+            if obj.get("processor_host") in (None, socket.gethostname()):
+                saved = obj.get("default_processors", obj.get("processors", self.default_processors))
+                if type(saved) is int and saved > 0:
+                    self.default_processors = min(available_cpus(), saved)
+            self.processors = self.default_processors
         except (OSError, ValueError, TypeError):
             pass
 
-    def save_preferences(self) -> None:
+    def save_preferences(self) -> bool:
         try:
             self.preferences.parent.mkdir(parents=True,exist_ok=True)
             with NamedTemporaryFile("w",encoding="utf-8",dir=self.preferences.parent,delete=False) as handle:
                 json.dump({"fluent_path":str(self.fluent_path) if self.fluent_path else "",
                            "output_root":str(self.output_root) if self.output_root else "",
-                           "outputs":asdict(self.output_options),"processors":self.processors},handle,ensure_ascii=False,indent=2)
+                           "outputs":asdict(self.output_options),
+                           "processors":self.default_processors,
+                           "default_processors":self.default_processors,
+                           "processor_host":socket.gethostname()},handle,ensure_ascii=False,indent=2)
                 tmp=Path(handle.name)
             os.replace(tmp,self.preferences)
+            return True
         except (OSError, TypeError) as error:
             self.notice.set(f"本次可运行，但无法记住设置：{error}")
+            return False
 
     def open_run_settings(self) -> None:
         if self.running:
@@ -177,6 +190,10 @@ class BatchWindow:
         mon_names=tk.StringVar(value="、".join(opt.monitor_names))
         anim_names=tk.StringVar(value="、".join(opt.animation_names))
         frequency=tk.StringVar(value=str(opt.animation_every));fps=tk.StringVar(value=str(opt.fps))
+        default_cores=tk.StringVar(value=str(self.default_processors))
+        limit=available_cpus()
+        ttk.Label(frame,text=f"本机默认核数（1–{limit}）").grid(row=12,column=0,sticky="w",pady=4)
+        ttk.Entry(frame,textvariable=default_cores,width=12).grid(row=12,column=1,sticky="w",padx=7)
         for i,label,var in [(0,"Fluent 程序或安装目录（空＝自动）",path),(1,"全局输出目录（空＝Case 同级）",dest),
                             (4,"监控名称筛选（空＝全部已启用）",mon_names),(6,"动画名称筛选（空＝全部已定义）",anim_names),
                             (7,"动画每隔多少迭代（0＝沿用 Case）",frequency),(8,"MP4 播放帧率",fps)]:
@@ -207,6 +224,9 @@ class BatchWindow:
                 messagebox.showerror("本机预检",str(exc),parent=dialog)
         def commit():
             try:
+                processors=positive_integer(default_cores.get().strip())
+                if processors > limit:
+                    raise ValueError(f"本机最多可用 {limit} 核。")
                 new=RunOutputs(monitors=monitors.get(),monitor_names=tuple(x.strip() for x in re.split(r"[、,，]",mon_names.get()) if x.strip()),
                                animations=animations.get(),animation_names=tuple(x.strip() for x in re.split(r"[、,，]",anim_names.get()) if x.strip()),
                                animation_every=int(frequency.get()),video=video.get(),fps=int(fps.get()),transcript=transcript.get(),
@@ -215,16 +235,21 @@ class BatchWindow:
                 messagebox.showerror("设置有误",str(exc),parent=dialog)
                 return
             self.output_options=new
+            self.default_processors=processors
             self.fluent_path=Path(path.get().strip()).expanduser() if path.get().strip() else None
             self.output_root=Path(dest.get().strip()).expanduser() if dest.get().strip() else None
             for row in self.rows:
                 if not row.post_only:
                     row.refresh_route(self.output_root)
                 row.state=row.message=""
-            self.save_preferences()
+            saved=self.save_preferences()
+            if not saved:
+                messagebox.showwarning("默认核数仅本次生效", self.notice.get(),parent=dialog)
             dialog.destroy()
             self.render()
-        buttons=ttk.Frame(frame);buttons.grid(row=12,column=0,columnspan=3,sticky="e",pady=(12,0))
+            if saved:
+                self.notice.set(f"已记住本机默认 {processors} 核。")
+        buttons=ttk.Frame(frame);buttons.grid(row=13,column=0,columnspan=3,sticky="e",pady=(12,0))
         ttk.Button(buttons,text="检查本机",command=check).pack(side="left",padx=5)
         ttk.Button(buttons,text="取消",command=dialog.destroy).pack(side="left",padx=5)
         ttk.Button(buttons,text="应用",command=commit,style="Primary.TButton").pack(side="left")
@@ -373,8 +398,6 @@ class BatchWindow:
         return int(selected[0]) if selected else None
 
     def choose_cases(self, *, post_only: bool = False) -> None:
-        if self.running:
-            return
         title = "选择已算完的 Fluent Case" if post_only else "选择 Fluent Case 文件"
         file_pattern = "*.cas.h5" if post_only else "*.cas.h5 *.cas *.cas.gz"
         chosen = filedialog.askopenfilenames(parent=self.root, title=title,
@@ -382,8 +405,6 @@ class BatchWindow:
         self.add_to_queue(chosen, post_only=post_only)
 
     def choose_case_folder(self) -> None:
-        if self.running:
-            return
         folder = filedialog.askdirectory(parent=self.root, title="递归导入文件夹中的 Fluent Case", mustexist=True)
         if not folder:
             return
@@ -410,6 +431,12 @@ class BatchWindow:
                 self.rows.append(CaseRow(path, route, post_only=post_only))
                 existing.add(key)
         if len(self.rows) > first_new:
+            if self.running:
+                for row in self.rows[first_new:]:
+                    row.state = "draft"
+                self.render(first_new)
+                self.notice.set("已加入队尾。可双击调整，确认后点击「追加到本轮」。")
+                return
             self.render(first_new)
             mode = "仅后处理" if post_only else "稳态求解"
             self.notice.set(f"已加入 {len(self.rows) - first_new} 个算例，运行方式为{mode}。")
@@ -536,9 +563,11 @@ class BatchWindow:
 
     def edit_case(self) -> None:
         index = self.selected_index()
-        if index is None or self.running:
+        if index is None:
             return
         row = self.rows[index]
+        if self.running and id(row) in self.locked_rows:
+            return
         window = tk.Toplevel(self.root)
         window.title("单项设置")
         window.transient(self.root)
@@ -730,13 +759,19 @@ class BatchWindow:
         self.tree.delete(*self.tree.get_children())
         for index, row in enumerate(self.rows):
             ready, state, _message = self.inspect_row(row)
-            current_state = row.state if row.state and (self.running or row.state in {"error", "post_warning"}) else state
+            current_state = row.state if row.state and (self.running or row.state in {"error", "post_warning", "unstarted"}) else state
             if current_state in {"saved", "post_saved", "已保存"}:
                 current_state, tags = "已保存", ("saved",)
             elif current_state == "post_running":
                 current_state, tags = "后处理中", ()
             elif current_state == "post_warning":
                 current_state, tags = "后处理待检查", ("problem",)
+            elif current_state == "draft":
+                current_state, tags = "待追加", ()
+            elif current_state == "queued":
+                current_state, tags = "已排入队尾", ()
+            elif current_state == "unstarted":
+                current_state, tags = "未开始", ("problem",)
             elif current_state == "running":
                 current_state, tags = "运行中", ()
             elif current_state == "error":
@@ -766,17 +801,23 @@ class BatchWindow:
         has_selection = index is not None
         enabled = (True, has_selection, has_selection and index > 0,
                    has_selection and index < len(self.rows) - 1, has_selection)
-        for button, available in zip(self.edit_controls, enabled):
-            button.state(["!disabled"] if available and not self.running else ["disabled"])
-        self.add_existing_button.state(["disabled"] if self.running else ["!disabled"])
+        selected_editable = has_selection and id(self.rows[index]) not in self.locked_rows
+        for n, (button, available) in enumerate(zip(self.edit_controls, enabled)):
+            during_run = n == 0 or (n == 4 and selected_editable)
+            button.state(["!disabled"] if available and (not self.running or during_run) else ["disabled"])
+        self.add_existing_button.state(["!disabled"])
         post_only_queue = self.rows and all(row.post_only for row in self.rows)
-        self.start_button.configure(text="开始后处理…" if post_only_queue else "开始批跑…")
-        self.start_button.state(["!disabled"] if self.rows and not self.running else ["disabled"])
+        pending = sum(id(row) not in self.locked_rows for row in self.rows)
+        self.start_button.configure(text=f"追加到本轮（{pending}）" if self.running else
+                                    ("开始后处理…" if post_only_queue else "开始批跑…"))
+        enabled_run = (pending > 0) if self.running else bool(self.rows)
+        self.start_button.state(["!disabled"] if enabled_run else ["disabled"])
         self.iteration_entry.state(["disabled"] if self.running else ["!disabled"])
         self.post_button.state(["disabled"] if self.running else ["!disabled"])
+        self.run_settings_button.configure(text=f"运行与保存…（默认 {self.default_processors} 核）")
         self.run_settings_button.state(["disabled"] if self.running else ["!disabled"])
         self.manifest_button.state(["disabled"] if self.running else ["!disabled"])
-        self.import_folder_button.state(["disabled"] if self.running else ["!disabled"])
+        self.import_folder_button.state(["!disabled"])
         self.result_button.state(["disabled"])
         if index is None or index >= len(self.rows):
             self.details.set("选中一行可查看完整保存路径。")
@@ -799,8 +840,36 @@ class BatchWindow:
                 details += f"\n后处理  {result_directory(ready.case_out, ready.data_out)}"
         self.details.set(details + (f"\n{row.message or message}" if row.message or message else ""))
 
+    def append_to_active_batch(self) -> None:
+        # UI owns queue changes. The worker only receives a fixed list, so an
+        # active Fluent session is never edited or restarted by the import.
+        seen = {path_key(item.data_out) for item in [*self.ready, *self.next_wave]}
+        new = []
+        for index, row in enumerate(self.rows):
+            if id(row) in self.locked_rows:
+                continue
+            item, state, message = self.inspect_row(row)
+            if state == "已保存":
+                continue
+            if item is None or path_key(item.data_out) in seen:
+                self.render(index)
+                messagebox.showwarning("未追加", message if item is None else "目标与当前队列重复，请改结果名称或目录。", parent=self.root)
+                return
+            new.append(item)
+            seen.add(path_key(item.data_out))
+        for item in new:
+            self.locked_rows.add(id(item.row))
+            item.row.state = "queued"
+            item.row.message = f"当前批次保存完成后继续，沿用本轮 {self.processors} 核。"
+        self.next_wave.extend(new)
+        self.render()
+        self.notice.set(f"已确认追加 {len(new)} 项。当前任务不受影响。")
+
     def start_batch(self) -> None:
-        if self.running or not self.rows:
+        if self.running:
+            self.append_to_active_batch()
+            return
+        if not self.rows:
             return
         for row in self.rows:
             if not row.post_only:
@@ -830,6 +899,8 @@ class BatchWindow:
             return
         if not self.confirm_run(ready_rows):
             return
+        self.locked_rows = {id(row) for row in self.rows}
+        self.next_wave = []
         self.ready = ready_rows
         self.running = True
         self.notice.set(f"正在准备 Fluent，待处理 {len(ready_rows)} 个算例。")
@@ -859,7 +930,7 @@ class BatchWindow:
             preview.insert("end", f"{number}. {item.row.case.name}　{item.iterations} 步　{start}\n    Data：{item.data_out}\n\n")
         preview.configure(state="disabled")
         accepted = False
-        core_count = tk.StringVar(value=str(self.processors))
+        core_count = tk.StringVar(value=str(self.default_processors))
         cpu_limit = available_cpus()
 
         def start() -> None:
@@ -872,7 +943,6 @@ class BatchWindow:
                 messagebox.showerror("求解核数有误", f"请输入 1 至 {cpu_limit} 的整数。", parent=dialog)
                 return
             self.processors = processors
-            self.save_preferences()
             accepted = True
             dialog.destroy()
 
@@ -950,7 +1020,24 @@ class BatchWindow:
                             self.completion_log.record(item.case_out, item.data_out, item.signature)
                         except OSError as error:
                             item.row.message += f"（结果已落盘，批跑记录写入失败：{error}）"
+                if status == "batch_done" and self.next_wave:
+                    ready, self.next_wave = self.next_wave, []
+                    self.ready = ready
+                    self.notice.set(f"{message} 开始处理已确认追加的 {len(ready)} 项。")
+                    self.render()
+                    threading.Thread(target=self.run_worker, args=(ready,), name="fluent-batch").start()
+                    continue
                 if status in {"batch_done", "batch_error"}:
+                    if status == "batch_error":
+                        for item in self.next_wave:
+                            item.row.state = "unstarted"
+                            item.row.message = "前一批失败，本项还未启动。"
+                        for item in self.ready:
+                            if item.row.state in {"", "queued"}:
+                                item.row.state = "unstarted"
+                                item.row.message = "前一项失败，本项还未启动。"
+                    self.next_wave = []
+                    self.locked_rows.clear()
                     self.running = False
                 self.notice.set(message)
                 self.render()
