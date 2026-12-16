@@ -17,6 +17,7 @@ from queue_paths import Route, paper_case_labels, portable_route
 from portable import available_cpus, discover_cases, find_fluent, open_folder, preferences_dir
 from run_outputs import MissingRunInput, RunOutputs, read_run_manifest
 from postprocess_batch import PostOptions, post_completed, process_saved_case, result_directory
+from solver_batch import IterationControl
 
 
 FONT = "Microsoft YaHei UI"
@@ -124,6 +125,9 @@ class BatchWindow:
         self.default_processors = min(4, available_cpus())
         self.processors = self.default_processors
         self.output_options = RunOutputs()
+        self.show_fluent_gui = os.name == "nt"
+        self.batch_show_fluent_gui = self.show_fluent_gui
+        self.iteration_control = IterationControl()
         self.fluent_path = None
         self.output_root = None
         self.preferences = preferences_dir() / "preferences.json"
@@ -133,7 +137,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v3.1")
+        root.title("Fluent 批处理与后处理 v3.2")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -156,6 +160,9 @@ class BatchWindow:
                 saved = obj.get("default_processors", obj.get("processors", self.default_processors))
                 if type(saved) is int and saved > 0:
                     self.default_processors = min(available_cpus(), saved)
+            visible = obj.get("show_fluent_gui")
+            if type(visible) is bool:
+                self.show_fluent_gui = visible
             self.processors = self.default_processors
         except (OSError, ValueError, TypeError):
             pass
@@ -169,7 +176,8 @@ class BatchWindow:
                            "outputs":asdict(self.output_options),
                            "processors":self.default_processors,
                            "default_processors":self.default_processors,
-                           "processor_host":socket.gethostname()},handle,ensure_ascii=False,indent=2)
+                           "processor_host":socket.gethostname(),
+                           "show_fluent_gui":self.show_fluent_gui},handle,ensure_ascii=False,indent=2)
                 tmp=Path(handle.name)
             os.replace(tmp,self.preferences)
             return True
@@ -191,6 +199,7 @@ class BatchWindow:
         anim_names=tk.StringVar(value="、".join(opt.animation_names))
         frequency=tk.StringVar(value=str(opt.animation_every));fps=tk.StringVar(value=str(opt.fps))
         default_cores=tk.StringVar(value=str(self.default_processors))
+        visible=tk.BooleanVar(value=self.show_fluent_gui)
         limit=available_cpus()
         ttk.Label(frame,text=f"本机默认核数（1–{limit}）").grid(row=12,column=0,sticky="w",pady=4)
         ttk.Entry(frame,textvariable=default_cores,width=12).grid(row=12,column=1,sticky="w",padx=7)
@@ -213,6 +222,8 @@ class BatchWindow:
         ttk.Checkbutton(frame,text="有 FFmpeg 时生成 MP4",variable=video).grid(row=9,column=0,columnspan=3,sticky="w")
         ttk.Checkbutton(frame,text="保留 Fluent transcript / 残差源文件",variable=transcript).grid(row=10,column=0,columnspan=3,sticky="w")
         ttk.Checkbutton(frame,text="Report Files 保存到各自 Case 同级（全队列默认）",variable=beside).grid(row=11,column=0,columnspan=3,sticky="w")
+        ttk.Checkbutton(frame,text="求解时显示 Fluent 原生窗口（看迭代与监控曲线）",
+                        variable=visible).grid(row=14,column=0,columnspan=3,sticky="w",pady=4)
         def check():
             try:
                 found=find_fluent(path.get().strip() or None)
@@ -236,6 +247,7 @@ class BatchWindow:
                 return
             self.output_options=new
             self.default_processors=processors
+            self.show_fluent_gui=visible.get()
             self.fluent_path=Path(path.get().strip()).expanduser() if path.get().strip() else None
             self.output_root=Path(dest.get().strip()).expanduser() if dest.get().strip() else None
             for row in self.rows:
@@ -244,12 +256,13 @@ class BatchWindow:
                 row.state=row.message=""
             saved=self.save_preferences()
             if not saved:
-                messagebox.showwarning("默认核数仅本次生效", self.notice.get(),parent=dialog)
+                messagebox.showwarning("设置仅本次生效", self.notice.get(),parent=dialog)
             dialog.destroy()
             self.render()
             if saved:
-                self.notice.set(f"已记住本机默认 {processors} 核。")
-        buttons=ttk.Frame(frame);buttons.grid(row=13,column=0,columnspan=3,sticky="e",pady=(12,0))
+                mode = "显示 Fluent 原生窗口" if self.show_fluent_gui else "后台求解"
+                self.notice.set(f"已记住本机默认 {processors} 核，{mode}。")
+        buttons=ttk.Frame(frame);buttons.grid(row=15,column=0,columnspan=3,sticky="e",pady=(12,0))
         ttk.Button(buttons,text="检查本机",command=check).pack(side="left",padx=5)
         ttk.Button(buttons,text="取消",command=dialog.destroy).pack(side="left",padx=5)
         ttk.Button(buttons,text="应用",command=commit,style="Primary.TButton").pack(side="left")
@@ -392,6 +405,32 @@ class BatchWindow:
         notice = ttk.Label(status, textvariable=self.notice, style="Muted.TLabel", justify="left")
         notice.grid(row=0, column=1, sticky="ew")
         notice.bind("<Configure>", lambda event: notice.configure(wraplength=event.width))
+        self.pause_button = ttk.Button(status, text="暂停", command=self.toggle_pause)
+        self.pause_button.grid(row=0, column=2, sticky="ne", padx=(8, 0))
+        self.stop_button = ttk.Button(status, text="停止迭代并保存", command=self.stop_iterations)
+        self.stop_button.grid(row=0, column=3, sticky="ne", padx=(6, 0))
+        self.update_iteration_buttons()
+
+    def update_iteration_buttons(self) -> None:
+        active, state = self.iteration_control.status()
+        enabled = active and state != "stop"
+        label = {"pause": "取消暂停", "paused": "继续"}.get(state, "暂停")
+        self.pause_button.configure(text=label)
+        for button in (self.pause_button, self.stop_button):
+            button.state(["!disabled"] if enabled else ["disabled"])
+
+    def toggle_pause(self) -> None:
+        self.iteration_control.toggle_pause()
+        active, state = self.iteration_control.status()
+        if active and state != "stop":
+            self.notice.set("等待当前小段迭代完成后暂停。" if state == "pause" else "已请求继续当前 Case。")
+        self.update_iteration_buttons()
+
+    def stop_iterations(self) -> None:
+        self.iteration_control.stop()
+        if self.iteration_control.status()[1] == "stop":
+            self.notice.set("已请求停止：当前小段结束后保存，后续 Case 不会自动启动。")
+        self.update_iteration_buttons()
 
     def selected_index(self) -> int | None:
         selected = self.tree.selection()
@@ -759,7 +798,7 @@ class BatchWindow:
         self.tree.delete(*self.tree.get_children())
         for index, row in enumerate(self.rows):
             ready, state, _message = self.inspect_row(row)
-            current_state = row.state if row.state and (self.running or row.state in {"error", "post_warning", "unstarted"}) else state
+            current_state = row.state if row.state and (self.running or row.state in {"error", "post_warning", "unstarted", "partial_saved", "stopped"}) else state
             if current_state in {"saved", "post_saved", "已保存"}:
                 current_state, tags = "已保存", ("saved",)
             elif current_state == "post_running":
@@ -772,6 +811,12 @@ class BatchWindow:
                 current_state, tags = "已排入队尾", ()
             elif current_state == "unstarted":
                 current_state, tags = "未开始", ("problem",)
+            elif current_state == "paused":
+                current_state, tags = "已暂停", ()
+            elif current_state == "partial_saved":
+                current_state, tags = "已停并保存", ("saved",)
+            elif current_state == "stopped":
+                current_state, tags = "已停止", ()
             elif current_state == "running":
                 current_state, tags = "运行中", ()
             elif current_state == "error":
@@ -795,6 +840,7 @@ class BatchWindow:
             self.tree.focus(item)
             self.tree.see(item)
         self.selection_changed()
+        self.update_iteration_buttons()
 
     def selection_changed(self) -> None:
         index = self.selected_index()
@@ -902,6 +948,8 @@ class BatchWindow:
         self.locked_rows = {id(row) for row in self.rows}
         self.next_wave = []
         self.ready = ready_rows
+        self.batch_show_fluent_gui = self.show_fluent_gui
+        self.iteration_control = IterationControl()
         self.running = True
         self.notice.set(f"正在准备 Fluent，待处理 {len(ready_rows)} 个算例。")
         self.render()
@@ -918,6 +966,9 @@ class BatchWindow:
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text=f"待处理 {len(rows)} 项，勾选 {len(self.post_options.selected)} 个后处理输出。将启动独立 Fluent 会话并占用许可证，不重写原 Case。",
                   wraplength=750).pack(anchor="w", pady=(0, 10))
+        if self.show_fluent_gui and any(not item.post_only for item in rows):
+            ttk.Label(frame, text="Fluent 窗口可看迭代、残差和 Case 中启用的 Report Plots。求解时请勿关闭窗口或手动改设置。",
+                      wraplength=750).pack(anchor="w", pady=(0, 8))
         preview = tk.Text(frame, wrap="word", height=10, font=(FONT, 10), foreground=INK, padx=10, pady=8)
         preview.pack(fill="both", expand=True)
         for number, item in enumerate(rows, start=1):
@@ -971,6 +1022,7 @@ class BatchWindow:
                     BatchJob(item.row.case, item.row.data, item.iterations, item.data_out.parent,
                              item.stem, "", pdf_table=item.row.pdf_table, outputs=self.report_options(item.row))
                     for item in rows]
+            mode = "gui" if self.batch_show_fluent_gui and any(not job.post_only for job in jobs) else None
             if self.post_options.selected:
                 warned = set()
                 completed = 0
@@ -993,14 +1045,19 @@ class BatchWindow:
                     post_report(index, "post_warning" if failed else "post_saved", message)
                     completed += not failed
 
-                run_batch(jobs, post_report, processors=self.processors, fluent_path=self.fluent_path, after_save=after_save)
+                stopped = run_batch(jobs, post_report, processors=self.processors, fluent_path=self.fluent_path,
+                                    ui_mode=mode, after_save=after_save, control=self.iteration_control)
                 suffix = f"后处理成功 {completed} 项，待检查 {len(warned)} 项。"
             else:
-                run_batch(jobs, report, processors=self.processors, fluent_path=self.fluent_path)
+                stopped = run_batch(jobs, report, processors=self.processors, fluent_path=self.fluent_path,
+                                    ui_mode=mode, control=self.iteration_control)
                 suffix = ""
         except Exception as error:
             report(-1, "batch_error", str(error) or type(error).__name__)
         else:
+            if stopped:
+                report(-1, "batch_stopped", "已停止本轮，后续和追加的 Case 均未启动。选中已停止行可查看保存路径。")
+                return
             report(-1, "batch_done", f"批次结束。{suffix or '未重写原 Case。'}" +
                    (f" {len(artifacts)} 项有附加输出警告，请查看结果清单。" if artifacts else ""))
 
@@ -1011,7 +1068,13 @@ class BatchWindow:
                 if index >= 0:
                     item = self.ready[index]
                     item.row.message = message
-                    if status in {"running", "saved", "error", "post_running", "post_saved", "post_warning"}:
+                    if status == "progress":
+                        if item.row.state == "running":
+                            self.notice.set(message)
+                            self.update_iteration_buttons()
+                            continue
+                        status = "running"
+                    if status in {"running", "paused", "stopped", "partial_saved", "saved", "error", "post_running", "post_saved", "post_warning"}:
                         item.row.state = status
                     if status == "artifact_warning":
                         item.row.state = "post_warning"
@@ -1027,15 +1090,16 @@ class BatchWindow:
                     self.render()
                     threading.Thread(target=self.run_worker, args=(ready,), name="fluent-batch").start()
                     continue
-                if status in {"batch_done", "batch_error"}:
-                    if status == "batch_error":
+                if status in {"batch_done", "batch_error", "batch_stopped"}:
+                    if status != "batch_done":
+                        reason = "用户已停止，本项还未启动。" if status == "batch_stopped" else "前一项失败，本项还未启动。"
                         for item in self.next_wave:
                             item.row.state = "unstarted"
-                            item.row.message = "前一批失败，本项还未启动。"
+                            item.row.message = reason
                         for item in self.ready:
                             if item.row.state in {"", "queued"}:
                                 item.row.state = "unstarted"
-                                item.row.message = "前一项失败，本项还未启动。"
+                                item.row.message = reason
                     self.next_wave = []
                     self.locked_rows.clear()
                     self.running = False

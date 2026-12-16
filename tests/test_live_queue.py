@@ -83,6 +83,47 @@ class LiveQueueTests(unittest.TestCase):
         self.assertFalse(self.app.running)
         self.assertFalse(self.app.locked_rows)
 
+    def test_visible_mode_is_saved_and_worker_forwards_it(self):
+        self.app.show_fluent_gui = True
+        self.app.open_run_settings()
+        frame = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)).winfo_children()[0]
+        visible = next(w for w in frame.winfo_children() if w.winfo_class() == "TCheckbutton" and w.grid_info()["row"] == 14)
+        buttons = next(w for w in frame.winfo_children() if w.winfo_class() == "TFrame" and w.grid_info()["row"] == 15)
+        visible.invoke()
+        buttons.winfo_children()[-1].invoke()
+        self.assertFalse(self.app.show_fluent_gui)
+        self.app.show_fluent_gui = True
+        self.app.read_preferences()
+        self.assertFalse(self.app.show_fluent_gui)
+        row = self.running_with(self.case("show-native"))
+        with patch("solver_batch.run_batch") as run:
+            for show, expected in ((True, "gui"), (False, None)):
+                self.app.batch_show_fluent_gui = show
+                self.app.run_worker([row])
+                self.assertEqual(run.call_args.kwargs["ui_mode"], expected)
+                self.assertEqual(run.call_args.kwargs["processors"], 50)
+
+    def test_control_buttons_and_stop_do_not_start_confirmed_queue(self):
+        self.running_with(self.case("A"))
+        self.app.add_to_queue([self.case("B")], post_only=False)
+        self.app.start_batch()
+        self.app.iteration_control.start()
+        self.app.update_iteration_buttons()
+        self.assertTrue(self.app.pause_button.instate(["!disabled"]))
+        self.app.pause_button.invoke()
+        self.assertEqual(self.app.iteration_control.status()[1], "pause")
+        self.app.stop_button.invoke()
+        self.assertEqual(self.app.iteration_control.status()[1], "stop")
+        self.assertTrue(self.app.stop_button.instate(["disabled"]))
+        self.app.events.put((0, "partial_saved", "partial path"))
+        self.app.events.put((-1, "batch_stopped", "stopped"))
+        with patch.object(gui.threading,"Thread") as start:
+            self.app.handle_events()
+            start.assert_not_called()
+        self.assertFalse(self.app.running)
+        self.assertEqual(self.app.rows[0].state, "partial_saved")
+        self.assertEqual(self.app.rows[1].state, "unstarted")
+
     def test_settings_save_core_default_across_reopen_but_not_other_host(self):
         self.app.open_run_settings()
         window = next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel))
@@ -90,7 +131,7 @@ class LiveQueueTests(unittest.TestCase):
         entry = next(w for w in frame.winfo_children() if w.winfo_class()=="TEntry" and w.grid_info()["row"]==12)
         entry.delete(0,"end")
         entry.insert(0,"50")
-        buttons = next(w for w in frame.winfo_children() if w.winfo_class()=="TFrame" and w.grid_info()["row"]==13)
+        buttons = next(w for w in frame.winfo_children() if w.winfo_class()=="TFrame" and w.grid_info()["row"]==15)
         buttons.winfo_children()[-1].invoke()
         self.assertEqual(self.app.default_processors, 50)
         self.app.processors = 24

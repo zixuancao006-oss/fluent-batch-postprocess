@@ -7,6 +7,7 @@ import sys
 import tempfile
 import tomllib
 from types import SimpleNamespace as NS
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +34,9 @@ class Group(dict):
 class FakeFluent:
     def __init__(self, graph=True):
         self.calls=[]
+        self.iteration = 0
+        self.scheme = NS(eval=lambda expr: self.iteration)
+        self.exit = lambda: self.calls.append(('exit', None))
         self.reports=Group()
         for label,defs in [("fgm output",["co-lookup","mass-co-out"]),("heat",["t-out"])]:
             self.reports[label]=NS(active=Setting(True),report_defs=Setting(defs),file_name=Setting("do-not-write.out"),
@@ -45,7 +49,7 @@ class FakeFluent:
                     storage_dir=Setting("."),append_filename=Setting(False),frequency=Setting(5),
                     frequency_of=Setting("iteration",["iteration"]))
         calc=NS(reporting_interval=Setting(5),iterate=self.iterate)
-        res=NS(options=NS(print=Setting(False)),equations=Group())
+        res=NS(options=NS(print=Setting(False),plot=Setting(False)),equations=Group())
         self.settings=NS(file=NS(
             auto_save=NS(data_frequency=Setting(5)), read_case=lambda **kw:self.calls.append(("read_case",kw)),
             read_data=lambda **kw:self.calls.append(("read_data",kw)),write_data=self.write_data,
@@ -66,7 +70,9 @@ class FakeFluent:
         self.calls.append(("write_data",file_name))
         with h5py.File(file_name,"x") as h:h.create_group("results").create_dataset("co",data=[1e-4])
     def iterate(self,iter_count):
+        self.residual_plot_during_iteration = self.settings.solution.monitor.residual.options.plot.get_state()
         self.calls.append(("iterate",iter_count))
+        self.iteration += iter_count
         self.log.write_text("iter continuity k time/iter\n"+
             "\n".join(f"{j} 1e-03 1e-03 00:00:01 {iter_count-j}" for j in range(1,iter_count+1)),encoding="utf-8")
         for report in self.reports.values():
@@ -92,6 +98,82 @@ class BatchTests(unittest.TestCase):
         self.case.write_bytes(b"arbitrary original case bytes; not opened by simulator")
         self.stage=self.directory/"staged";self.stage.mkdir()
         self.setup=sb.CaseSetup(3,"double",False,None)
+
+    def test_pause_and_resume_preserve_solver_and_verified_progress(self):
+        control = sb.IterationControl()
+        solver = FakeFluent(graph=False)
+        solver.reports.clear()
+        solver.iteration = 200
+        solver.log = self.stage/"fake.trn"
+        paused = Event()
+        errors = []
+        result = []
+        def notify(_idx, state, message):
+            if message.startswith("已完成 5 /"):
+                control.toggle_pause()
+            if state == "paused":
+                paused.set()
+        def worker():
+            try:
+                result.append(sb._controlled_iterations(solver, 12, control, notify, 0,
+                                                       read_iteration=sb._iteration_reader(solver)))
+            except Exception as exc:
+                errors.append(exc)
+        thread = Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(paused.wait(2))
+            self.assertEqual(solver.iteration, 205)
+            self.assertEqual(control.status(), (True, "paused"))
+            control.toggle_pause()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(result, [12])
+            self.assertEqual(solver.iteration, 212)
+        finally:
+            if thread.is_alive():
+                control.stop()
+                thread.join(2)
+
+    def test_stop_writes_partial_data_and_does_not_run_next_case(self):
+        import ansys.fluent.core as pyfluent
+        control = sb.IterationControl()
+        solver = FakeFluent(graph=False)
+        events = []
+        def notify(idx, state, message):
+            events.append((idx, state, message))
+            if message.startswith("已完成 5 /"):
+                control.stop()
+        second = self.directory/"second.cas.h5"
+        second.write_bytes(b"second")
+        jobs = [sb.BatchJob(c,None,12,self.directory,c.stem,"") for c in (self.case, second)]
+        with patch.object(sb,"_case_setup",return_value=self.setup), \
+             patch.object(sb,"find_fluent",return_value=NS(executable=Path("fluent.exe"),source="mock",release="242")), \
+             patch.object(pyfluent,"launch_fluent",return_value=solver) as launch:
+            stopped = sb.run_batch(jobs, notify, ui_mode="gui", control=control)
+        self.assertTrue(stopped)
+        self.assertEqual(launch.call_args.kwargs["ui_mode"], "gui")
+        data, = self.directory.glob("*stopped5*.dat.h5")
+        verify_data(data)
+        self.assertTrue(any(e[0] == 0 and e[1] == "partial_saved" for e in events))
+        self.assertFalse(any(e[0] == 1 for e in events))
+        self.assertFalse(any(e[1] == "saved" for e in events))
+        self.assertEqual([c[0] for c in solver.calls].count("read_case"),1)
+        [manifest] = self.directory.glob("*stopped5*-run/run.json")
+        actual = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(actual["iterations"],5)
+        self.assertEqual(actual["solver"]["termination"],"user_stopped")
+        self.assertEqual(read_run_manifest(manifest),(self.case,data))
+
+    def test_visible_gui_enables_residual_plot_only_during_solve(self):
+        solver=FakeFluent(graph=False)
+        branch=self.directory/"gui";branch.mkdir()
+        job=sb.BatchJob(self.case,None,3,branch,"visible","")
+        sb._run_one(solver,job,self.setup,self.stage,lambda *a:None,0,"242",visible_gui=True)
+        self.assertTrue(solver.residual_plot_during_iteration)
+        self.assertFalse(solver.settings.solution.monitor.residual.options.plot.get_state())
+        verify_data(branch/"visible.dat.h5")
 
     def test_data_reports_and_native_frames_without_case_resave(self):
         original=self.case.read_bytes()

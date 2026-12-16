@@ -2,12 +2,13 @@
 
 from contextlib import ExitStack, contextmanager
 from shutil import rmtree
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isclose
 import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory, mkdtemp
+from threading import Condition
 from time import sleep
 from typing import Callable
 
@@ -38,6 +39,97 @@ class CaseSetup:
 
 
 Report = Callable[[int, str, str], None]
+
+
+class IterationControl:
+    """Worker-owned solver; the Tk thread only signals at verified chunk boundaries."""
+    def __init__(self):
+        self._cv = Condition()
+        self._state = "running"
+        self._active = False
+
+    def status(self) -> tuple[bool, str]:
+        with self._cv:
+            return self._active, self._state
+
+    def start(self) -> None:
+        with self._cv:
+            if self._state != "stop":
+                self._state = "running"
+            self._active = True
+
+    def finish(self) -> None:
+        with self._cv:
+            self._active = False
+            if self._state != "stop":
+                self._state = "running"
+
+    def toggle_pause(self) -> None:
+        with self._cv:
+            if self._active and self._state != "stop":
+                self._state = "pause" if self._state == "running" else "running"
+                self._cv.notify_all()
+
+    def stop(self) -> None:
+        with self._cv:
+            if self._active:
+                self._state = "stop"
+                self._cv.notify_all()
+
+    def boundary(self, announce_paused) -> bool:
+        with self._cv:
+            if self._state == "pause":
+                self._state = "paused"
+                announce_paused()
+            self._cv.wait_for(lambda: self._state != "paused")
+            return self._state != "stop"
+
+
+class _StoppedRun(Exception):
+    def __init__(self, data: Path | None, actual: int = 0, warnings=()):
+        self.data, self.actual, self.warnings = data, actual, warnings
+
+
+def _controlled_iterations(solver, requested: int, control: IterationControl, report, index: int,
+                           *, read_iteration, suffix: str = "") -> int:
+    base = read_iteration()
+    actual = 0
+    control.start()
+    try:
+        report(index, "running", f"已完成 0 / {requested} 步{suffix}")
+        while actual < requested:
+            if not control.boundary(lambda: report(index, "paused", f"已暂停：{actual} / {requested} 步。继续时不重新初始化。")):
+                break
+            steps = min(5, requested - actual)
+            solver.settings.solution.run_calculation.iterate(iter_count=steps)
+            verified = read_iteration() - base
+            if verified != actual + steps:
+                # Don't mistake a manual interruption or solver failure for an approved stop.
+                raise RuntimeError(f"Fluent 迭代计数异常：实测 {verified}，本阶段应为 {actual + steps}。"
+                                   "为避免发布未经确认的结果，队列已停止。")
+            actual = verified
+            report(index, "progress", f"已完成 {actual} / {requested} 步{suffix}")
+        return actual
+    finally:
+        control.finish()
+
+
+def _iteration_reader(solver):
+    # The first expression is Ansys's documented solver counter. For older
+    # releases probe the legacy read-only RP counter before the first step.
+    last_error = None
+    for expression in ("(get-current-iteration)", "(rpgetvar 'iteration)"):
+        def read(expr=expression):
+            value = solver.scheme.eval(expr)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"非有效迭代计数：{value!r}")
+            return value
+        try:
+            read()
+            return read
+        except Exception as exc:
+            last_error = exc
+    raise RuntimeError("无法读取 Fluent 原生迭代计数，未开始迭代。") from last_error
 
 
 def _case_setup(job: BatchJob) -> CaseSetup:
@@ -232,7 +324,8 @@ def _read_case(solver, job: BatchJob, setup: CaseSetup) -> None:
 
 
 def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index: int,
-             release: str | None = None) -> list[str]:
+             release: str | None = None, *, visible_gui: bool = False,
+             control: IterationControl | None = None) -> list[str]:
     settings = solver.settings
     original = fingerprint(job.case, hash_file=True)
     initial_data = fingerprint(job.data) if job.data is not None else None
@@ -258,17 +351,36 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
         if job.data is None and setup.fgm:
             zones, low, high = _patch_fgm(solver, stage)
             report(index, "running", f"已对 {len(zones)} 个流体 Cell Zone Patch Progress Variable = 1，回读 {low:g}～{high:g}。")
-        report(index, "running", f"运行 {job.iterations} 步")
+        if visible_gui:
+            try:
+                _change_for_run(changes, settings.solution.monitor.residual.options.plot, True)
+            except Exception as exc:
+                report(-1, "info", f"无法自动打开残差曲线，将保留 Case 的绘图设置：{exc}")
+        suffix = "；在 Fluent 窗口查看控制台、Residuals 和已启用的 Report Plots" if visible_gui else ""
+        report(index, "running", f"运行 {job.iterations} 步{suffix}")
         transcript = stage / "solve.trn"
         settings.file.start_transcript(file_name=transcript.as_posix())
         try:
-            settings.solution.run_calculation.iterate(iter_count=job.iterations)
+            if control is None:
+                settings.solution.run_calculation.iterate(iter_count=job.iterations)
+            else:
+                actual = _controlled_iterations(solver, job.iterations, control, report, index,
+                                                read_iteration=_iteration_reader(solver), suffix=suffix)
         finally:
             settings.file.stop_transcript()
-        actual = _completed_iterations(transcript, job.iterations)
-        if actual != job.iterations:
-            raise RuntimeError(f"实际推进 {actual} 步，计划 {job.iterations} 步。")
+        if control is None:
+            actual = _completed_iterations(transcript, job.iterations)
+            if actual != job.iterations:
+                raise RuntimeError(f"实际推进 {actual} 步，计划 {job.iterations} 步。")
 
+    partial = actual < job.iterations
+    if partial and actual == 0:
+        raise _StoppedRun(None)
+    requested = job.iterations
+    if partial:
+        token = stage.name.rsplit("-", 1)[-1]
+        job = replace(job, stem=f"{job.stem}-stopped{actual}-{token}")
+        report(index, "running", f"停止迭代，正在保存 {actual} / {requested} 步的 Data 与选定输出。")
     target, _run_folder = _result_paths(job)
     if fingerprint(job.case) != {k:v for k,v in original.items() if k!="sha256"}:
         raise RuntimeError("原 Case 在计算期间被改动；为避免错配，结果未发布。")
@@ -283,10 +395,13 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
     try:
         publish_run(job, target, stage, monitors, animations, warnings, input_case=original,
                     input_data=initial_data, pdf=setup.pdf, iteration_count=actual,
-                    solver_info={"release":release,"dimension":setup.dimension,"precision":setup.precision,"mesh":"fixed"})
+                    solver_info={"release":release,"dimension":setup.dimension,"precision":setup.precision,"mesh":"fixed",
+                                 "requested_iterations": requested,
+                                 "termination": "user_stopped" if partial else "completed"})
     except (OSError, RuntimeError, ValueError) as exc:
         warnings.append(f"Data 已写出，但附加输出未完整归档：{exc}；临时目录：{stage}")
-        return warnings
+    if partial:
+        raise _StoppedRun(target, actual, warnings)
     return warnings
 
 
@@ -314,8 +429,9 @@ def _startup_workspace(report: Report):
 
 def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
               after_save: AfterSave | None = None, ui_mode: str | None = None,
-              fluent_path: Path | str | None = None) -> None:
-    """Validate then run each steady case in queue order."""
+              fluent_path: Path | str | None = None,
+              control: IterationControl | None = None) -> bool:
+    """Validate then run each steady case. Return true if the user stopped the queue."""
     import ansys.fluent.core as pyfluent
 
     _check_inputs(jobs)
@@ -342,6 +458,8 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
             solver = None
             previous = None
             for index, (job, setup) in enumerate(zip(jobs, setups)):
+                if control and control.status()[1] == "stop":
+                    return True
                 stage = None
                 issues = []
                 try:
@@ -384,11 +502,28 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                             raise FileExistsError(f"结果已存在：{job.folder / job.stem}")
                         stage = Path(mkdtemp(prefix=".fluent-batch-", dir=job.folder))
                         report(index, "running", f"读取 {job.case.name}")
-                        issues = _run_one(solver, job, setup, stage, report, index, install.release)
+                        issues = _run_one(solver, job, setup, stage, report, index, install.release,
+                                          visible_gui=launch_ui == "gui", control=control)
                         case_out, data_out = job.case, _result_paths(job)[0]
                         report(index, "saved", str(data_out))
                         if issues:
                             report(index, "artifact_warning", "；".join(issues))
+                except _StoppedRun as stopped:
+                    if stopped.data is None:
+                        report(index, "stopped", "尚未完成迭代，没有保存新的 Data。")
+                    else:
+                        message = f"已停止并保存 {stopped.actual} / {job.iterations} 步：{stopped.data}"
+                        if stopped.warnings:
+                            message += "；" + "；".join(stopped.warnings)
+                        report(index, "partial_saved", message)
+                    if stage is not None:
+                        try:
+                            solver.chdir(Path(startup).as_posix())
+                            if stopped.data is None or stopped.data.with_name(stopped.data.name.removesuffix(".dat.h5") + "-run").joinpath("run.json").is_file():
+                                rmtree(stage)
+                        except Exception as exc:
+                            report(-1, "info", f"临时目录暂未清理：{stage}（{exc}）")
+                    return True
                 except Exception as exc:
                     if job.post_only:
                         report(index, "post_warning", f"已保存的解读入失败：{exc}")
@@ -396,7 +531,7 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                     location = f"\n临时结果目录：{stage}" if stage else ""
                     report(index, "error", f"{exc}{location}")
                     raise
-                if after_save is not None:
+                if after_save is not None and not (control and control.status()[1] == "stop"):
                     try:
                         after_save(index, solver, case_out, data_out, stage / "solve.trn" if stage else None)
                     except Exception as exc:
@@ -411,3 +546,4 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                     rmtree(stage)
                 except Exception as exc:
                     report(-1, "info", f"结果已保存，临时目录清理未完成：{exc}")
+    return bool(control and control.status()[1] == "stop")
