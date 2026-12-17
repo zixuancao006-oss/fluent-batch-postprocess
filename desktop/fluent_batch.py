@@ -8,7 +8,7 @@ import socket
 import re
 import threading
 import tkinter as tk
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from tkinter import filedialog, messagebox, ttk
@@ -17,7 +17,7 @@ from queue_paths import Route, paper_case_labels, portable_route
 from portable import available_cpus, discover_cases, find_fluent, open_folder, preferences_dir
 from run_outputs import MissingRunInput, RunOutputs, read_run_manifest
 from postprocess_batch import PostOptions, post_completed, process_saved_case, result_directory
-from solver_batch import IterationControl, plan_stem
+from solver_batch import IterationControl, QueueSlot, plan_stem
 from windows_fluent_gui import WindowsFluentWindow
 
 
@@ -109,6 +109,7 @@ class ReadyRow:
     data_out: Path
     signature: list
     post_only: bool = False
+    slot: QueueSlot = field(default_factory=QueueSlot, compare=False)
 
 
 class BatchWindow:
@@ -139,7 +140,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v3.2.1")
+        root.title("Fluent 批处理与后处理 v3.4")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -524,12 +525,29 @@ class BatchWindow:
         self.render(len(self.rows)-1)
         self.notice.set("已按结果清单配对原 Case 与 Data；无需再选择一份新 Case。")
 
+    def can_remove(self, row: CaseRow) -> bool:
+        if not self.running or id(row) not in self.locked_rows:
+            return True
+        return any(item.row is row and item.slot.status() == "waiting"
+                   for item in (*self.ready, *self.next_wave))
+
     def remove_case(self) -> None:
         index = self.selected_index()
-        if index is not None and not self.running:
-            self.rows.pop(index)
-            self.render(min(index, len(self.rows) - 1))
-            self.notice.set(f"队列还有 {len(self.rows)} 个算例。")
+        if index is None:
+            return
+        row = self.rows[index]
+        if self.running and id(row) in self.locked_rows:
+            item = next((i for i in (*self.ready, *self.next_wave) if i.row is row), None)
+            # Never shorten self.ready. Queued worker events still use its original indices.
+            if item is None or not item.slot.remove():
+                self.notice.set("该项已启动或已完成，无法移出。")
+                self.selection_changed()
+                return
+            self.next_wave = [i for i in self.next_wave if i is not item]
+            self.locked_rows.discard(id(row))
+        self.rows.pop(index)
+        self.render(min(index, len(self.rows) - 1))
+        self.notice.set(f"已移出 {row.case.name}，未删除任何文件。")
 
     def move_case(self, direction: int) -> None:
         index = self.selected_index()
@@ -864,7 +882,8 @@ class BatchWindow:
                    has_selection and index < len(self.rows) - 1, has_selection)
         selected_editable = has_selection and id(self.rows[index]) not in self.locked_rows
         for n, (button, available) in enumerate(zip(self.edit_controls, enabled)):
-            during_run = n == 0 or (n == 4 and selected_editable)
+            during_run = (n == 0 or (n == 4 and selected_editable)
+                          or (n == 1 and has_selection and self.can_remove(self.rows[index])))
             button.state(["!disabled"] if available and (not self.running or during_run) else ["disabled"])
         self.add_existing_button.state(["!disabled"])
         post_only_queue = self.rows and all(row.post_only for row in self.rows)
@@ -904,7 +923,8 @@ class BatchWindow:
     def append_to_active_batch(self) -> None:
         # UI owns queue changes. The worker only receives a fixed list, so an
         # active Fluent session is never edited or restarted by the import.
-        seen = {path_key(item.data_out) for item in [*self.ready, *self.next_wave]}
+        seen = {path_key(item.data_out) for item in (*self.ready, *self.next_wave)
+                if item.slot.status() != "removed"}
         new = []
         for index, row in enumerate(self.rows):
             if id(row) in self.locked_rows:
@@ -1050,9 +1070,10 @@ class BatchWindow:
             from solver_batch import BatchJob, run_batch
 
             jobs = [BatchJob(item.case_out, item.data_out, 0, item.data_out.parent, item.stem,
-                             "", post_only=True, pdf_table=item.row.pdf_table) if item.post_only else
+                             "", post_only=True, pdf_table=item.row.pdf_table, slot=item.slot) if item.post_only else
                     BatchJob(item.row.case, item.row.data, item.iterations, item.data_out.parent,
-                             item.stem, "", pdf_table=item.row.pdf_table, outputs=self.report_options(item.row))
+                             item.stem, "", pdf_table=item.row.pdf_table, outputs=self.report_options(item.row),
+                             slot=item.slot)
                     for item in rows]
             mode = "gui" if self.batch_show_fluent_gui and any(not job.post_only for job in jobs) else None
             if self.post_options.selected:

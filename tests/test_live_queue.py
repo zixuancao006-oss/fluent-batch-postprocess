@@ -96,6 +96,47 @@ class LiveQueueTests(unittest.TestCase):
             start.return_value.start.assert_called_once()
             self.assertEqual(self.app.next_wave,[])
 
+    def test_remove_waiting_rows_without_changing_worker_indices(self):
+        a, b, c = (self.case(name) for name in ("a", "b", "c"))
+        self.app.add_to_queue([a, b, c], post_only=False)
+        with patch.object(self.app, "confirm_run", return_value=True), patch.object(gui.threading, "Thread"):
+            self.app.start_batch()
+        first, second, third = self.app.ready
+        remove = self.app.edit_controls[1]
+        # Simulate the worker starting just before the UI processes its first event.
+        self.app.render(0)
+        self.assertTrue(first.slot.claim())
+        self.app.remove_case()
+        self.assertEqual(len(self.app.rows), 3)
+        self.assertTrue(remove.instate(["disabled"]))
+        self.app.render(1)
+        self.assertTrue(remove.instate(["!disabled"]))
+        remove.invoke()
+        self.assertFalse(second.slot.claim())
+        self.assertEqual([r.case for r in self.app.rows], [a, c])
+        self.assertEqual(len(self.app.ready), 3)
+        third.slot.claim()
+        self.app.events.put((2, "running", "third"))
+        self.app.handle_events()
+        self.assertEqual(self.app.rows[1].message, "third")
+        self.assertTrue(remove.instate(["disabled"]))
+        # A removed case can be explicitly re-added without a false conflict.
+        self.app.add_to_queue([b], post_only=False)
+        self.app.start_batch()
+        self.assertEqual(self.app.next_wave[0].row.case, b)
+        self.app.render(2)
+        remove.invoke()
+        self.assertFalse(self.app.next_wave)
+        self.app.add_to_queue([b], post_only=False)
+        self.app.render(2)
+        remove.invoke()
+        self.assertEqual(len(self.app.rows), 2)
+        self.assertTrue(self.app.start_button.instate(["disabled"]))
+        with patch.object(gui.threading, "Thread") as thread:
+            self.app.events.put((-1, "batch_done", "done"))
+            self.app.handle_events()
+            thread.assert_not_called()
+
     def test_batch_error_leaves_pending_unstarted(self):
         self.running_with(self.case("a"))
         self.app.add_to_queue([self.case("b")],post_only=False)

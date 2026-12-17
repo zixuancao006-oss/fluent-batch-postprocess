@@ -166,6 +166,34 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(actual["solver"]["termination"],"user_stopped")
         self.assertEqual(read_run_manifest(manifest),(self.case,data))
 
+    def test_remove_waiting_case_during_iterations(self):
+        import ansys.fluent.core as pyfluent
+        solver = FakeFluent(graph=False)
+        jobs = []
+        for name in ("first", "skip", "last"):
+            case = self.directory / f"{name}.cas.h5"
+            case.write_bytes(b"sample")
+            jobs.append(sb.BatchJob(case, None, 6, self.directory, name, "", slot=sb.QueueSlot()))
+        saved = []
+        def report(index, state, message):
+            if index == 0 and state == "progress" and "5 /" in message:
+                self.assertFalse(jobs[0].slot.remove())
+                self.assertTrue(jobs[1].slot.remove())
+            if state == "saved":
+                saved.append(index)
+        install = NS(executable=Path("fluent.exe"), source="mock", release="242")
+        with patch.object(sb, "_case_setup", return_value=self.setup), \
+             patch.object(sb, "find_fluent", return_value=install), \
+             patch.object(pyfluent, "launch_fluent", return_value=solver) as launch:
+            stopped = sb.run_batch(jobs, report, control=sb.IterationControl())
+        launch.assert_called_once()
+        self.assertFalse(stopped)
+        self.assertEqual(saved, [0, 2])
+        self.assertEqual([v["file_name"] for k, v in solver.calls if k == "read_case"],
+                         [jobs[i].case.as_posix() for i in (0, 2)])
+        self.assertTrue(jobs[1].case.exists())
+        self.assertFalse(any(p.exists() for p in sb._result_paths(jobs[1])))
+
     def test_visible_gui_enables_residual_plot_only_during_solve(self):
         solver=FakeFluent(graph=False)
         branch=self.directory/"gui";branch.mkdir()

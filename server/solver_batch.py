@@ -8,13 +8,37 @@ import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory, mkdtemp
-from threading import Condition
+from threading import Condition, Lock
 from time import sleep
 from typing import Callable
 
 from portable import available_cpus, find_fluent
 from run_outputs import (RunOutputs, fingerprint, place_no_replace, prepare_animations,
                          prepare_report_files, publish_run, verify_data)
+
+
+class QueueSlot:
+    """The worker and UI compete for one transition from waiting."""
+    def __init__(self):
+        self._lock = Lock()
+        self._state = "waiting"
+
+    def status(self):
+        with self._lock:
+            return self._state
+
+    def _take(self, state):
+        with self._lock:
+            if self._state != "waiting":
+                return False
+            self._state = state
+            return True
+
+    def claim(self):
+        return self._take("started")
+
+    def remove(self):
+        return self._take("removed")
 
 
 @dataclass(frozen=True)
@@ -28,6 +52,7 @@ class BatchJob:
     post_only: bool = False
     pdf_table: Path | None = None
     outputs: RunOutputs = RunOutputs()
+    slot: QueueSlot | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +236,8 @@ def _check_inputs(jobs: list[BatchJob]) -> None:
         raise ValueError("队列中没有算例。")
     seen = set()
     for job in jobs:
+        if job.slot and job.slot.status() == "removed":
+            continue
         if not job.case.is_file():
             raise FileNotFoundError(f"找不到 Case：{job.case}")
         if job.pdf_table is not None and not job.pdf_table.is_file():
@@ -466,11 +493,15 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
     install = find_fluent(fluent_path)
     report(-1, "info", f"Fluent：{install.executable}（{install.source}）")
     report(-1, "info", f"检查 {len(jobs)} 个 Case 的稳态设置与外部文件")
-    setups = []
+    prepared = []
     for index, job in enumerate(jobs):
+        if job.slot and job.slot.status() == "removed":
+            continue
         try:
-            setups.append(_case_setup(job))
+            prepared.append((index, job, _case_setup(job)))
         except Exception as exc:
+            if job.slot and not job.slot.claim():
+                continue
             report(index, "error", str(exc))
             raise
 
@@ -478,9 +509,13 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
         with ExitStack() as session:
             solver = None
             previous = None
-            for index, (job, setup) in enumerate(zip(jobs, setups)):
+            for index, job, setup in prepared:
                 if control and control.status()[1] == "stop":
                     return True
+                if job.slot:
+                    if not job.slot.claim():
+                        continue
+                    report(index, "post_running" if job.post_only else "running", f"正在准备 {job.case.name}")
                 stage = None
                 issues = []
                 try:

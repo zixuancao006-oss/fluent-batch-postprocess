@@ -1,7 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
 set "TARGET=%~1"
-if not defined TARGET set /p "TARGET=Idle v3.2.1 folder or backup folder: "
+if not defined TARGET set /p "TARGET=Idle v3.1-v3.3 folder or backup folder: "
 if not defined TARGET exit /b 1
 set "TARGET=%TARGET:"=%"
 echo Target: "%TARGET%"
@@ -12,7 +12,7 @@ exit /b 1
 :locate
 set "ROOT=%TARGET%"
 for %%D in ("%TARGET%") do set "LEAF=%%~nxD"
-if /i "%LEAF:~0,20%"==".backup-before-v3.3-" set "ROOT=%TARGET%\.."
+if /i "%LEAF:~0,20%"==".backup-before-v3.4-" set "ROOT=%TARGET%\.."
 for %%D in ("%ROOT%" "%ROOT%\desktop" "%ROOT%\server") do (
     if exist "%%~fD\.venv\Scripts\python.exe" (
         set "PYTHON_EXE=%%~fD\.venv\Scripts\python.exe"
