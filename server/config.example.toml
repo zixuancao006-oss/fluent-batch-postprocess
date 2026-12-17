@@ -9,7 +9,7 @@
 # core_budget = 8
 # max_sessions = 2
 log_dir = 'logs'
-# 省略 output_root：结果放进每个 Case 同级的 Fluent_Results。
+# 省略 output_root：Data 与 Case 同目录，优先同主名。
 # output_root = 'results'
 # ui_mode 省略时由程序选择，动画选了需要图形驱动。
 # ui_mode = 'no_gui'
@@ -36,7 +36,7 @@ iterations = 500
 # 瞬态暂不定步数批跑；已有配套解可进行仅后处理：
 # [[jobs]]
 # case = 'input/run-b.cas.h5'
-# data = 'input/Fluent_Results/run-b-iter500.dat.h5'
+# data = 'input/run-b.dat.h5'
 # post_only = true
 # modules = ['outlet_csv', 'centerline_plot']
 #

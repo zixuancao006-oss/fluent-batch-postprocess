@@ -326,7 +326,7 @@ def portable_route(case: Path, *, folder: Path | None = None, **labels) -> Route
     inferred = paper_case_labels(case)
     merged = {**inferred, **{key: val for key, val in labels.items() if val}}
     base = resolve(case, folder=case.parent, **merged)
-    destination = Path(folder).expanduser() if folder else case.parent / "Fluent_Results"
+    destination = Path(folder).expanduser() if folder else case.parent
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", _case_stem(case)).strip(" .")
     if not cleaned or re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", cleaned, re.I):
         cleaned = "case-" + cleaned
@@ -336,4 +336,4 @@ def portable_route(case: Path, *, folder: Path | None = None, **labels) -> Route
     # The only inferred physics label retained is informational; solver setup
     # verifies the actual Case and doesn't rely on a name on disk.
     return Route(base.grid, base.model, base.pressure, base.secondary, base.variant, base.extra,
-                 destination, cleaned[:130], ())
+                 destination, cleaned, ())

@@ -294,8 +294,75 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(options.animation_names,("One",))
         with self.assertRaises(ValueError):_load_outputs({"animation_every":-1})
         job=_load_job(parsed["jobs"][0],self.directory,set()).job
-        self.assertEqual(job.folder,self.directory/"Fluent_Results")
-        self.assertEqual(job.stem,"original-iter500")
+        self.assertEqual(job.folder,self.directory)
+        self.assertEqual(job.stem,"original")
+
+    def test_auto_pair_continue_and_multiple_versions(self):
+        spec = {"case": self.case.name, "iterations": 3}
+        first = self.directory / "original.dat.h5"
+        for n, stem in enumerate(("original", "original-iter3", "original-iter3-v2")):
+            job = _load_job(spec, self.directory, set()).job
+            sb._check_inputs([job])
+            self.assertEqual(job.stem, stem)
+            stage = self.directory / f"tmp-{n}"
+            stage.mkdir()
+            solver = FakeFluent(graph=False)
+            sb._run_one(solver, job, self.setup, stage, lambda *a: None, 0)
+            target, run = sb._result_paths(job)
+            self.assertEqual(target, self.directory / f"{stem}.dat.h5")
+            self.assertEqual(read_run_manifest(run / "run.json"), (self.case, target))
+            self.assertTrue(list((run / "monitors").glob("*.out")))
+            meta = json.loads((run / "run.json").read_text(encoding="utf8"))
+            self.assertTrue(meta["options"]["reports_beside_case"])
+            if n == 0:
+                stamp = sb.fingerprint(first, hash_file=True)
+                spec["data"] = first.name
+            else:
+                self.assertIn(("read_data", {"file_name": first.as_posix()}), solver.calls)
+                self.assertNotIn(("initialize", None), solver.calls)
+                self.assertEqual(meta["start_data"]["name"], first.name)
+                self.assertEqual(sb.fingerprint(first, hash_file=True), stamp)
+        self.assertEqual(len(list(self.directory.glob("*.out"))), 6)
+        self.assertFalse((self.directory / "Fluent_Results").exists())
+
+    def test_conflicts_and_explicit_paths(self):
+        spec = {"case": self.case.name}
+        (self.directory / "original-run").mkdir()
+        (self.directory / "original-iter500.cas.h5").touch()
+        job = _load_job(spec, self.directory, set()).job
+        self.assertEqual(job.stem, "original-iter500-v2")
+        with self.assertRaises(FileExistsError):
+            sb._check_inputs([job, job])
+        fixed = _load_job(dict(spec, output_name="original"), self.directory, set()).job
+        with self.assertRaises(FileExistsError):
+            sb._check_inputs([fixed])
+        central = self.directory / "central"
+        self.assertEqual(_load_job(spec, self.directory, set(), output_root=central).job.folder, central)
+        custom = _load_job(dict(spec, output_folder="elsewhere", output_name="custom"),
+                           self.directory, set(), output_root=central).job
+        self.assertEqual(sb._result_paths(custom)[0], self.directory / "elsewhere/custom.dat.h5")
+        target, _ = sb._result_paths(job)
+        target.write_bytes(b"other writer")
+        with self.assertRaises(FileExistsError):
+            sb._run_one(FakeFluent(False), job, self.setup, self.stage, lambda *a: None, 0)
+        self.assertEqual(target.read_bytes(), b"other writer")
+
+    def test_old_manifest_and_suffixes(self):
+        for ext in (".CAS.H5", ".cas.gz", ".cas"):
+            case = self.directory / ("sample.01" + ext)
+            case.touch()
+            self.assertEqual(_load_job({"case": case.name}, self.directory, set()).job.stem, "sample.01")
+            case.unlink()
+        old = self.directory / "Fluent_Results"
+        old.mkdir()
+        job = sb.BatchJob(self.case, None, 3, old, "original-iter3", "")
+        sb._run_one(FakeFluent(False), job, self.setup, self.stage, lambda *a: None, 0)
+        data, run = sb._result_paths(job)
+        self.assertEqual(read_run_manifest(run / "run.json"), (self.case, data))
+        queued = _load_job({"case": self.case.name, "data": str(data), "post_only": True,
+                            "modules": ["monitor_csv"]}, self.directory, {"monitor_csv"})
+        self.assertEqual(queued.job.data, data)
+        self.assertTrue(queued.job.post_only)
 
     def test_cross_machine_discovery(self):
         install=self.directory/"v242"

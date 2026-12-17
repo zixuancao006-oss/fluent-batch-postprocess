@@ -183,6 +183,24 @@ def _case_setup(job: BatchJob) -> CaseSetup:
     return CaseSetup(dimension, "double" if precision == 2 else "single", fgm, pdf)
 
 
+def plan_stem(folder: Path, base: str, iterations: int, *, completed=None) -> str:
+    """Freeze the previewed target. A later race must fail, never silently redirect."""
+    version = f"{base}-iter{iterations}"
+    for number in range(10001):
+        stem = base if number == 0 else version if number == 1 else f"{version}-v{number}"
+        data = folder / f"{stem}.dat.h5"
+        if completed is not None and completed(data):
+            return stem
+        # Don't pair a versioned Data with a different, similarly named Case.
+        suffixes = (".dat.h5", ".dat", ".dat.gz", "-run", "-post")
+        if number:
+            suffixes += (".cas.h5", ".cas", ".cas.gz")
+        if not any(p.exists() or p.is_symlink() for p in
+                   (folder / f"{stem}{suffix}" for suffix in suffixes)):
+            return stem
+    raise FileExistsError(f"没有可用结果名，请指定其他名称或目录：{base}")
+
+
 def _result_paths(job: BatchJob) -> tuple[Path, Path]:
     """New output Data and its companion run folder; never an output Case."""
     return job.folder / f"{job.stem}.dat.h5", job.folder / f"{job.stem}-run"
@@ -390,6 +408,8 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
         settings.file.async_optimize.set_state(False)
     settings.file.write_data(file_name=staged_data.as_posix())
     verify_data(staged_data)
+    if _run_folder.exists() or _run_folder.is_symlink():
+        raise FileExistsError(f"运行期间归档目标被占用：{_run_folder}")
     place_no_replace(staged_data, target)
     warnings = [*monitor_warnings, *animation_warnings]
     try:

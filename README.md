@@ -8,7 +8,13 @@
 | Linux 桌面操作 | [桌面版说明](desktop/使用说明.md)，使用 Tk 图形界面 |
 | 无人值守 Windows 服务器或 Linux 单节点 | [服务器版说明](server/服务器版使用说明.md)，使用 TOML |
 
-v3.2.1：Windows 图形版求解时默认显示 Fluent 原生窗口。切到 Fluent 看控制台迭代、残差，以及 Case 中已启用的 Report Plots；启动确认框可明确切换前台/后台，运行中可点「显示 Fluent 窗口」。详见 [运行和监控说明](REPORTS-V3.md#v32运行时显示-fluent-窗口)。
+## v3.3 便携版升级
+
+等批次全部结束并退出批处理工具，将新版 ZIP **解压到单独目录**。Windows 把原 v3.2.1 文件夹（含 `desktop`、`server`）拖到新版 `Update.cmd` 上，核对路径后按 Y。也可单独拖入其中一个程序目录。完成后从原来的入口启动。Linux 可执行 `python3 update.py "/path/to/old"`。
+
+升级器检查原程序的 SHA-256，只替换改动的 Python 程序，保留运行环境、配置、示例、说明、算例和已有结果。若版本不符或有本地修改会停止。要还原，把原目录中新生成的 `.backup-before-v3.3-…` 文件夹拖到同一个 `Update.cmd`，或把备份路径传给 `update.py`。请保留新版解压目录。
+
+Windows 图形版求解时默认显示 Fluent 原生窗口。切到 Fluent 看控制台迭代、残差，以及 Case 中已启用的 Report Plots；启动确认框可明确切换前台/后台，运行中可点「显示 Fluent 窗口」。详见 [运行和监控说明](REPORTS-V3.md#v32运行时显示-fluent-窗口)。
 
 ## 首次启动
 
@@ -16,16 +22,22 @@ v3.2.1：Windows 图形版求解时默认显示 Fluent 原生窗口。切到 Flu
 
 ## 算完后怎么打开？
 
-默认在原始 Case 同级的 `Fluent_Results/` 生成：
+默认将 Data 放在原 Case 旁。首次同主名保存后，可在 Fluent 里用 **Read → Case & Data** 选择原始 CFF Case。启用的 Report Files 默认另有带唯一编号的同级副本。
+
+- 留空 GUI 全局和单项保存目录、结果名附加标签，CLI 省略 `output_root`、`output_folder`、`output_name`，即可使用默认路径。设置了输出目录时优先用该目录。
+- 同名 Data、运行归档或后处理目录已存在时另存 `run-a-iter500.dat.h5`，再重名追加 `-v2`、`-v3`。500 是本轮步数。队列内重复目标或手填的 CLI 输出名冲突会报错。运行期间若 Data 被占用，写出会失败并保留临时目录。
+- **续算需指定起始 Data**。旧解保留，同名自动读取仍指向原版本。打开新版本请选本次的 `run.json`，或先读 Case，再单独读对应 Data。旧 `Fluent_Results` 清单仍可打开，升级不会搬动历史结果。
+- GUI 对已记录且输入和设置相同的任务显示「已保存」。需要重新计算时可添加新的结果名标签。主动停止后保留带 `-stopped` 的部分结果，不占用正式名称。
 
 ```text
-Fluent_Results/
-├── run-a-iter500.dat.h5
-└── run-a-iter500-run/
+cases/
+├── run-a.cas.h5
+├── run-a.dat.h5
+└── run-a-run/
     ├── run.json
     ├── monitors/        # Case 中已启用且本次实际写出的 Report Files
     ├── animations/      # 选择保存且本次实际生成的 Fluent 动画
-    └── solver.trn       # 选择保留完整求解日志时
+    └── solve.trn       # 选择保留完整求解日志时
 ```
 
 桌面版点「打开结果清单」选择 `run.json`，自动找到原 Case 并验证指纹，再配上 Data。如移到另一台电脑，保留相对目录结构，或在界面中选择移过去的**同一个** Case。也可直接在 Fluent 依次 **File → Read → Case**（原始 Case）、**File → Read → Data**（本次结果）。外置的 FGM/PDF 表应一同保存。若 Case 只设了 Report Plot，或没有预设 Solution Animation，最终 Data 不能补出历史监控或动画。

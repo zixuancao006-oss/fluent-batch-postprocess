@@ -17,7 +17,7 @@ from queue_paths import Route, paper_case_labels, portable_route
 from portable import available_cpus, discover_cases, find_fluent, open_folder, preferences_dir
 from run_outputs import MissingRunInput, RunOutputs, read_run_manifest
 from postprocess_batch import PostOptions, post_completed, process_saved_case, result_directory
-from solver_batch import IterationControl
+from solver_batch import IterationControl, plan_stem
 from windows_fluent_gui import WindowsFluentWindow
 
 
@@ -645,7 +645,7 @@ class BatchWindow:
             (5, "pressure", "环境压力标签", row.pressure or ("" if conflicted_pressure else row.route.pressure)),
             (6, "secondary", "二次风进口（无则填「无」）", row.secondary or ("" if conflicted_secondary else row.route.secondary)),
             (7, "variant", "二次风工况分支", row.variant or row.route.variant),
-            (8, "extra", "结果名附加标签", row.extra or row.route.extra),
+            (8, "extra", "结果名附加标签", row.extra),
             (9, "folder", "指定保存目录（空白用默认）", row.folder or ""),
             (10, "pdf_table", "配套 FGM/PDF 表（可选）", row.pdf_table or ""),
         ):
@@ -779,9 +779,7 @@ class BatchWindow:
                 return None, "待处理", "输入 Case 文件不存在或格式有误。"
             if row.data and (not row.data.is_file() or not row.data.name.lower().endswith((".dat", ".dat.h5", ".dat.gz"))):
                 return None, "待处理", "起始 Data 文件不存在或格式有误。"
-            stem = f"{row.route.stem}-iter{iterations}"
             case_out = row.case
-            data_out = folder / f"{stem}.dat.h5"
             report_options = self.report_options(row)
             signature = [file_stamp(row.case), file_stamp(row.data) if row.data else None,
                          iterations, report_options.monitors, list(report_options.monitor_names),
@@ -791,6 +789,9 @@ class BatchWindow:
                          file_stamp(row.pdf_table) if row.pdf_table else None]
             if report_options.monitors and report_options.reports_beside_case:
                 signature.append("reports-beside-case-v3")
+            stem = plan_stem(folder, row.route.stem, iterations,
+                             completed=lambda p: self.completion_log.matches(case_out, p, signature))
+            data_out = folder / f"{stem}.dat.h5"
             ready = ReadyRow(row, iterations, stem, case_out, data_out, signature)
             if self.completion_log.matches(case_out, data_out, signature):
                 if not post_completed(case_out, data_out, self.post_options):
@@ -799,7 +800,10 @@ class BatchWindow:
                 return ready, "已保存", "当前设置的输出已保存。"
             if data_out.exists() or data_out.is_symlink() or (folder / f"{stem}-run").exists():
                 return None, "结果重名", "目标已有文件，请在单项设置中加一个附加标签或另选保存目录。"
-            return ready, "待跑", ""
+            note = ""
+            if stem != row.route.stem:
+                note = "已有同名结果，另存新版本。请用本次 run.json 或单独读取新 Data。"
+            return ready, "待跑", note
         except (ValueError, OSError) as error:
             return None, "待处理", str(error)
 
@@ -991,6 +995,8 @@ class BatchWindow:
             start = f"续算 {item.row.data.name}" if item.row.data else "初始化"
             if not item.row.data and item.row.route.model.casefold() == "fgm":
                 start += "、FGM Patch"
+            if item.stem != item.row.route.stem:
+                start += "（另存版本，请单独读取新 Data）"
             preview.insert("end", f"{number}. {item.row.case.name}　{item.iterations} 步　{start}\n    Data：{item.data_out}\n\n")
         preview.configure(state="disabled")
         accepted = False

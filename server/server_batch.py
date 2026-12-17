@@ -100,7 +100,7 @@ def _without_case_suffix(path):
 def _load_job(spec, base, available_modules, outputs=RunOutputs(), output_root=None):
     from parallel_batch import ParallelJob
     from postprocess_batch import PostOptions, result_directory
-    from solver_batch import BatchJob
+    from solver_batch import BatchJob, plan_stem
 
     _check_keys(spec, JOB_FIELDS)
     case = _input_path(spec.get("case"), base, "case", CASE_SUFFIXES)
@@ -130,10 +130,13 @@ def _load_job(spec, base, available_modules, outputs=RunOutputs(), output_root=N
         stem = case.name
     else:
         folder = (_path(spec["output_folder"], base, "output_folder") if "output_folder" in spec
-                  else (output_root or case.parent / "Fluent_Results"))
+                  else (output_root or case.parent))
         _writable_directory(folder)
         iterations = _integer(spec.get("iterations", 500), "iterations")
-        stem = _result_name(spec.get("output_name", f"{_without_case_suffix(case)}-iter{iterations}"))
+        if "output_name" in spec:
+            stem = _result_name(spec["output_name"])
+        else:
+            stem = plan_stem(folder, _without_case_suffix(case), iterations)
 
     wall_zone = spec.get("wall_zone", 1)
     wall_zone = _integer(wall_zone, "wall_zone", minimum=0) or None
@@ -208,7 +211,7 @@ def _preflight(config, *, reports_beside_case=False):
             from postprocess_batch import result_directory
             target = str(result_directory(job.case, job.data))
         else:
-            target = str(job.folder / job.stem)
+            target = str(job.folder / f"{job.stem}.dat.h5")
         print(f"  [{index}] {item.processors} 核 · {job.case.name} → {target}")
     return jobs, max_sessions, budget, log_dir, install.executable, ui_mode
 
@@ -280,7 +283,7 @@ def _write_discovery(directory, output):
         return json.dumps(value, ensure_ascii=False)
     with output.open("x",encoding="utf-8") as f:
         f.write("# 新队列默认从头算。需要续算时，在对应项指定 data。\n"
-                "# 先用 --check 核对。结果默认在每个 Case 同级的 Fluent_Results 中。\n"
+                "# 先用 --check 核对。Data 默认与 Case 同目录、同主名，已有结果时另存版本。\n"
                 "[batch.outputs]\nmonitors = true\nanimations = false\ntranscript = false\n")
         for case in cases:
             f.write(f"\n[[jobs]]\ncase = {quoted(case)}\niterations = 500\n")

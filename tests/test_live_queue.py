@@ -48,6 +48,31 @@ class LiveQueueTests(unittest.TestCase):
         self.app.render(0)
         return item
 
+    def test_preview_completion_and_continuation(self):
+        case = self.case("sample.01")
+        self.app.add_to_queue([case], post_only=False)
+        row = self.app.rows[0]
+        first, _, _ = self.app.inspect_row(row)
+        self.assertEqual(first.data_out, self.work / "sample.01.dat.h5")
+        first.data_out.touch()
+        self.app.completion_log.record(case, first.data_out, first.signature)
+        self.assertEqual(self.app.inspect_row(row)[1], "已保存")
+        row.data = first.data_out
+        second, _, note = self.app.inspect_row(row)
+        self.assertIn("另存", note)
+        self.assertEqual(second.data_out, self.work / "sample.01-iter500.dat.h5")
+        with patch("solver_batch.run_batch") as run:
+            self.app.run_worker([second])
+            job, = run.call_args.args[0]
+            self.assertEqual(job.stem, second.stem)
+            self.assertEqual(job.data, first.data_out)
+        second.data_out.touch()
+        self.app.completion_log.record(case, second.data_out, second.signature)
+        self.assertEqual(self.app.inspect_row(row)[1], "已保存")
+        row.folder = self.work / "central"
+        row.refresh_route()
+        self.assertEqual(self.app.inspect_row(row)[0].data_out, row.folder / first.data_out.name)
+
     def test_import_then_confirm_reuses_existing_batch_budget_after_save(self):
         a, b = self.case("case-a"), self.case("case-b")
         current = self.running_with(a)
