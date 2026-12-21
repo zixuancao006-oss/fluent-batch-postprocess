@@ -19,7 +19,7 @@ from run_outputs import RunOutputs
 
 
 DEPENDENCIES = ("ansys.fluent.core", "h5py", "numpy", "scipy", "matplotlib")
-RUN_FIELDS = {"max_sessions", "core_budget", "log_dir", "fluent_path", "output_root", "outputs", "ui_mode"}
+RUN_FIELDS = {"pdf_dir", "max_sessions", "core_budget", "log_dir", "fluent_path", "output_root", "outputs", "ui_mode"}
 JOB_FIELDS = {
     "case", "data", "pdf_table", "output_folder", "output_name", "model", "iterations", "processors",
     "modules", "post_only", "wall_name", "wall_zone", "outlet_name", "wall_reference", "outlet_reference", "outputs",
@@ -188,16 +188,25 @@ def _preflight(config, *, reports_beside_case=False):
     install = find_fluent(fluent_path)
 
     available_modules = {item.key for item in MODULES}
+    from case_info import index_tables, table_files, inspect_case, match_table
+    tables_index = index_tables(table_files(_path(batch["pdf_dir"], config.parent, "batch.pdf_dir"))) if "pdf_dir" in batch else None
     jobs = []
     for index, spec in enumerate(specs, 1):
         try:
             if reports_beside_case and not spec.get("post_only", False):
                 spec = {**spec, "outputs": {**spec.get("outputs", {}), "monitors": True,
                                             "monitor_names": [], "reports_beside_case": True}}
+            if tables_index is not None and not spec.get("pdf_table"):
+                source = _input_path(spec.get("case"), config.parent, "case", CASE_SUFFIXES)
+                if inspect_case(source).uses_pdf:
+                    spec = {**spec, "pdf_table": str(match_table(source,tables_index))}
+                    print(f"{source.name}  {inspect_case(source).label}  {spec['pdf_table']}")
             queued = _load_job(spec, config.parent, available_modules, outputs, output_root)
             if queued.processors > budget:
                 raise ValueError(f"processors={queued.processors} 超出批次核心预算 {budget}")
-            _case_setup(queued.job)
+            setup = _case_setup(queued.job)
+            meta = inspect_case(queued.job.case)
+            print(f"{queued.job.case.name} · {'FGM' if setup.fgm else '非 FGM'} · {meta.label or '压力待核'} · PDF {setup.pdf or '—'}")
         except Exception as exc:
             raise ValueError(f"第 {index} 个算例检查失败：{exc}") from exc
         jobs.append(queued)
@@ -226,6 +235,9 @@ def _run(config, jobs, max_sessions, budget, log_dir, fluent_path, ui_mode):
     log_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-")
     run_dir = Path(mkdtemp(prefix=stamp, dir=log_dir))
+    from live_resume import LiveQueue
+    live = LiveQueue(run_dir)
+    jobs = list(jobs)
     mutex = Lock()
     records = [dict(case=str(item.job.case), processors=item.processors, status="queued", message="")
                for item in jobs]
@@ -241,6 +253,9 @@ def _run(config, jobs, max_sessions, budget, log_dir, fluent_path, ui_mode):
             with mutex:
                 journal.write(json.dumps(event, ensure_ascii=False) + "\n")
                 if number is not None:
+                    if status == "saved":
+                        live.record(number, jobs[index])
+                        records[index]["data"] = message
                     if status == "artifact_warning":
                         records[index].setdefault("artifact_warnings", []).append(message)
                     else:
@@ -249,10 +264,21 @@ def _run(config, jobs, max_sessions, budget, log_dir, fluent_path, ui_mode):
                 print(f"{event['time']} [{label}] {status} {message}", flush=True)
 
         try:
-            result = run_parallel(jobs, report, max_sessions=max_sessions, core_budget=budget,
-                                  ui_mode=ui_mode, fluent_path=fluent_path)
-            for index, status in result.items():
-                records[index]["status"] = status
+            start=0
+            while start<len(jobs):
+                def send(index,status,message):
+                    report(index+start if index>=0 else index,status,message)
+                result = run_parallel(jobs[start:], send, max_sessions=max_sessions, core_budget=budget,
+                                      ui_mode=ui_mode, fluent_path=fluent_path)
+                for index, status in result.items():
+                    records[start+index]["status"] = status
+                start=len(jobs)
+                following=live.take(jobs)
+                for item in following:
+                    records.append(dict(case=str(item.job.case),processors=item.processors,status="queued",
+                                        initial_data=str(item.job.data),iterations=item.job.iterations,message=""))
+                    jobs.append(item)
+                    report(len(jobs)-1,"queued",f"从 {item.job.data} 再算 {item.job.iterations} 步")
             if all(record["status"] in SUCCESS for record in records):
                 exit_code=3 if any(record.get("artifact_warnings") for record in records) else 0
         except KeyboardInterrupt:
@@ -261,6 +287,7 @@ def _run(config, jobs, max_sessions, budget, log_dir, fluent_path, ui_mode):
         except Exception as exc:
             report(-1, "error", str(exc))
         finally:
+            live.close()
             summary.update(status={0: "complete", 1: "failed", 3: "complete_with_warnings", 130: "interrupted"}[exit_code],
                            finished_at=_timestamp())
             (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
@@ -292,7 +319,7 @@ def _write_discovery(directory, output):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="在 Windows/Linux 服务器上运行 Fluent 批次")
+    parser = argparse.ArgumentParser(description="Windows/Linux 批次。二次风示踪见 run.py trace --help，运行中续算见 run.py resume --help")
     parser.add_argument("config", nargs="?", type=Path, help="批次 TOML 配置文件")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check", action="store_true", help="检查配置、输入、环境和资源预算，跳过启动")

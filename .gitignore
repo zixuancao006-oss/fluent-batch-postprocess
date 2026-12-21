@@ -37,3 +37,15 @@
 *.hsf
 *.ppm
 *.mp4
+
+**/Tracer_Results/
+**/*-tracer/
+*.sqlite
+*.dll
+*.so
+.ruff_cache/
+*.sif
+*.fla
+*.fla.gz
+*.npz
+*.lnk

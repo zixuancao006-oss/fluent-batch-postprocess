@@ -82,6 +82,12 @@ def available_cpus(env=None) -> int:
         if value.isdecimal() and int(value) > 1:
             raise ValueError("该工具使用单节点 Fluent，请提交单节点作业。")
     values = [os.cpu_count() or 1]
+    if os.name == "nt":
+        import ctypes
+        proc, machine = ctypes.c_size_t(), ctypes.c_size_t()
+        api = ctypes.windll.kernel32
+        if api.GetProcessAffinityMask(ctypes.c_void_p(-1), ctypes.byref(proc), ctypes.byref(machine)) and proc.value:
+            values.append(proc.value.bit_count())
     if hasattr(os, "process_cpu_count"):
         values.append(os.process_cpu_count() or 1)
     if hasattr(os, "sched_getaffinity"):
@@ -103,11 +109,11 @@ def discover_cases(directory: Path, *, limit=500) -> list[Path]:
         raise ValueError(f"目录不存在：{directory}")
     cases = []
     for dirpath, dirs, names in os.walk(directory, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.casefold() not in
-                         {"fluent_results", "logs", "results", "__pycache__"})
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not d.lower().startswith("uds_") and not d.lower().endswith(("-post","-run","-tracer")) and d.casefold() not in
+                         {"tracer_results","fluent_results", "logs", "results", "__pycache__"})
         for name in sorted(names):
             src = Path(dirpath) / name
-            if name.lower().endswith((".cas.h5", ".cas", ".cas.gz")) and not src.is_symlink() and src.is_file():
+            if not name.lower().endswith("_uds.cas.h5") and name.lower().endswith((".cas.h5", ".cas", ".cas.gz")) and not src.is_symlink() and src.is_file():
                 cases.append(src)
                 if len(cases) > limit:
                     raise ValueError(f"一次最多添加 {limit} 个算例，建议分批导入子文件夹。")

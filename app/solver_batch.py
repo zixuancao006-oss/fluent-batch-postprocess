@@ -201,6 +201,11 @@ def _case_setup(job: BatchJob) -> CaseSetup:
         if pdf is None:
             raise FileNotFoundError(f"找不到 Case 引用的 Fluent PDF 表：{reference}")
 
+    from case_info import verify_table, verify_pair
+    if job.data is not None:
+        verify_pair(job.case,job.data)
+    if pdf is not None:
+        verify_table(pdf, variables.get("operating-pressure") or None)
     dimension = case.num_dimensions()
     precision = case.precision()
     if dimension not in (2, 3) or precision not in (1, 2):
@@ -478,6 +483,7 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
               after_save: AfterSave | None = None, ui_mode: str | None = None,
               fluent_path: Path | str | None = None,
               control: IterationControl | None = None,
+              gui_driver: str | None = None,
               on_solver_started: Callable[[object, str], None] | None = None) -> bool:
     """Validate then run each steady case. Return true if the user stopped the queue."""
     import ansys.fluent.core as pyfluent
@@ -538,6 +544,7 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                             precision=setup.precision,
                             processor_count=processors,
                             ui_mode=launch_ui,
+                            **({"graphics_driver": gui_driver} if launch_ui=="gui" and gui_driver else {}),
                             py=False,
                             cwd=Path(startup).as_posix(),
                             cleanup_on_exit=True,

@@ -7,7 +7,7 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 import fluent_batch as gui
 
 
@@ -47,6 +47,59 @@ class LiveQueueTests(unittest.TestCase):
         self.app.processors = 50
         self.app.render(0)
         return item
+
+    def test_continue_two_completed_while_third_runs(self):
+        cases = [self.case(name) for name in ("first","second","active")]
+        self.app.add_to_queue(cases,post_only=False)
+        with patch.object(self.app,"confirm_run",return_value=True),patch.object(gui.threading,"Thread"):
+            self.app.start_batch()
+            old = self.app.ready[:]
+            for k in [0,1]:
+                old[k].data_out.write_bytes(b"saved")
+                self.app.events.put((k,"saved",str(old[k].data_out)))
+            self.app.events.put((2,"running","active"))
+            self.app.handle_events()
+            self.app.tree.selection_set("0","1")
+            self.app.render()
+            with patch.object(gui.simpledialog,"askinteger",return_value=700):
+                self.app.resume_selection()
+            self.app.start_batch()
+            self.assertEqual(self.app.ready,old)
+            self.assertEqual(self.app.rows[2].state,"running")
+            self.assertEqual(len(self.app.next_wave),2)
+            for k,item in enumerate(self.app.next_wave):
+                self.assertEqual(item.row.data,old[k].data_out)
+                self.assertEqual(item.iterations,700)
+                self.assertNotEqual(item.data_out,old[k].data_out)
+            with self.assertRaises(ValueError):
+                self.app.resume_sources(self.app.rows[:1])
+            self.app.events.put((-1,"batch_done","next wave"))
+            self.app.handle_events()
+            self.assertEqual(len(self.app.ready),2)
+            with patch("solver_batch.run_batch", return_value=False) as run:
+                self.app.run_worker(self.app.ready)
+                jobs=run.call_args.args[0]
+                self.assertEqual([job.data for job in jobs],[i.data_out for i in old[:2]])
+            for k in [0,1]:
+                self.assertEqual(old[k].data_out.read_bytes(),b"saved")
+
+    def test_continuation_fails_closed_if_input_changes(self):
+        item=self.running_with(self.case("case"))
+        item.data_out.write_bytes(b"old")
+        self.app.events.put((0,"saved","done"))
+        self.app.handle_events()
+        self.app.add_resumes(self.app.resume_sources([item.row]),500)
+        item.data_out.write_bytes(b"changed")
+        self.assertIsNone(self.app.inspect_row(self.app.rows[-1])[0])
+        with self.assertRaises(ValueError):
+            self.app.resume_sources([item.row])
+
+    def test_trace_dialog_can_open_without_launching(self):
+        from tracer_dialog import open_tracer
+        open_tracer(self.app)
+        self.root.update_idletasks()
+        self.assertFalse(self.app.tracing)
+        self.assertTrue(any(isinstance(w,tk.Toplevel) for w in self.root.winfo_children()))
 
     def test_preview_completion_and_continuation(self):
         case = self.case("sample.01")

@@ -1,5 +1,0 @@
-ansys-fluent-core==0.42.1
-h5py>=3.10
-matplotlib>=3.8
-numpy>=1.26
-scipy>=1.11

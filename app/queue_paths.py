@@ -28,7 +28,17 @@ MODEL_TAG = re.compile(
     re.I,
 )
 CANONICAL_MODEL = {name.casefold(): name for name in MODEL_NAMES}
-SECONDARY_MARKER = re.compile(r"(?:^|[-_ ])(?:zd|secondary[-_ ]?air|second[-_ ]?air)(?=$|[-_ ]|\d)", re.I)
+SECONDARY_MARKER = re.compile(r"(?:^|[-_ ])(?:zd|zhidingfenliu|secondary[-_ ]?air|second[-_ ]?air)(?=$|[-_ ]|\d)", re.I)
+
+
+@dataclass(frozen=True)
+class ArchiveRoots:
+    ordinary: Path
+    secondary: Path
+
+
+def default_archive_roots() -> ArchiveRoots:
+    return ArchiveRoots(ORDINARY_ROOT, SECONDARY_ROOT)
 
 
 @dataclass(frozen=True)
@@ -127,10 +137,10 @@ def _pressure_ok(path: Path, branch: Path, pressure: str) -> bool:
     return bool(not labels or labels[-1] == _pascals(pressure))
 
 
-def _ordinary_folders(grid: str, model: str, pressure: str, source: Path) -> list[Path]:
+def _ordinary_folders(root: Path, grid: str, model: str, pressure: str, source: Path) -> list[Path]:
     candidates = [
         folder
-        for branch in _directories(ORDINARY_ROOT)
+        for branch in _directories(root)
         if _grid(branch.name) == grid
         for folder in _descendants(branch, 3)
         if _model_folder(folder, model) and _pressure_ok(folder, branch, pressure)
@@ -140,9 +150,9 @@ def _ordinary_folders(grid: str, model: str, pressure: str, source: Path) -> lis
     return exact or selected
 
 
-def _secondary_roots(root: Path, grid: str, geometry: str, depth: int):
+def _secondary_roots(root: Path, grid: str, geometry: str, depth: int, parent_label: str = ""):
     for child in _directories(root):
-        label = "/".join(_relative_parts(child, SECONDARY_ROOT))
+        label = f"{parent_label}/{child.name}"
         candidate_grid = _grid(label)
         candidate_geometry = _geometry(label)
         if candidate_grid and candidate_grid != grid:
@@ -152,15 +162,15 @@ def _secondary_roots(root: Path, grid: str, geometry: str, depth: int):
         if candidate_grid and candidate_geometry:
             yield child
         elif depth > 1:
-            yield from _secondary_roots(child, grid, geometry, depth - 1)
+            yield from _secondary_roots(child, grid, geometry, depth - 1, label)
 
 
 def _secondary_folders(
-    grid: str, model: str, pressure: str, secondary: str, variant: str, source: Path
+    root: Path, grid: str, model: str, pressure: str, secondary: str, variant: str, source: Path
 ) -> list[Path]:
     candidates = []
     geometry = _geometry(secondary) or secondary
-    for branch in _secondary_roots(SECONDARY_ROOT, grid, geometry, 3):
+    for branch in _secondary_roots(root, grid, geometry, 3):
         descendants = list(_descendants(branch, 3))
         compatible = [
             folder
@@ -197,15 +207,17 @@ def resolve(
     variant: str = "",
     extra: str = "",
     folder: Path | None = None,
+    roots: ArchiveRoots | None = None,
 ) -> Route:
     """Infer labels, using explicit values whenever the user has supplied them."""
+    roots = roots or default_archive_roots()
     case = Path(case)
     name = _case_stem(case)
     parents = case.parent.parts[-5:]
-    archived_secondary = bool(_relative_parts(case, SECONDARY_ROOT))
+    archived_secondary = bool(_relative_parts(case, roots.secondary))
     if folder is not None:
         folder = Path(folder)
-    target_secondary = bool(folder and (folder == SECONDARY_ROOT or _relative_parts(folder, SECONDARY_ROOT)))
+    target_secondary = bool(folder and (folder == roots.secondary or _relative_parts(folder, roots.secondary)))
     parts = parents + (name,)
     target_parts = folder.parts[-5:] if folder else ()
     issues = []
@@ -272,12 +284,12 @@ def resolve(
     elif GRID.fullmatch(grid) and model and PRESSURE.fullmatch(pressure) and secondary:
         try:
             candidates = (
-                _ordinary_folders(grid, model, pressure, case.parent)
+                _ordinary_folders(roots.ordinary, grid, model, pressure, case.parent)
                 if secondary == "无"
-                else _secondary_folders(grid, model, pressure, secondary, variant, case.parent)
+                else _secondary_folders(roots.secondary, grid, model, pressure, secondary, variant, case.parent)
             )
         except OSError as error:
-            issues.append(f"无法读取现有归档目录：{error.filename or error}")
+            issues.append(f"无法读取归档目录：{error.filename or error}。请检查「归档目录」设置。")
         else:
             if len(candidates) == 1:
                 folder = candidates[0]
@@ -286,7 +298,7 @@ def resolve(
                 folders = "、".join(str(path) for path in candidates[:3])
                 issues.append(f"匹配到多个归档目录，请在单项设置指定：{folders}")
             else:
-                root = ORDINARY_ROOT if secondary == "无" else SECONDARY_ROOT
+                root = roots.ordinary if secondary == "无" else roots.secondary
                 issues.append(f"在 {root} 找不到匹配目录，请在单项设置指定。")
 
     tags = [grid, model, pressure]
@@ -324,6 +336,12 @@ def portable_route(case: Path, *, folder: Path | None = None, **labels) -> Route
     """Use a per-Case folder by default. Naming labels never block a solve."""
     case = Path(case)
     inferred = paper_case_labels(case)
+    from case_info import inspect_case
+    info = inspect_case(case)
+    if info.label:
+        inferred["pressure"] = info.label
+    if info.fgm:
+        inferred["model"] = "FGM"
     merged = {**inferred, **{key: val for key, val in labels.items() if val}}
     base = resolve(case, folder=case.parent, **merged)
     destination = Path(folder).expanduser() if folder else case.parent

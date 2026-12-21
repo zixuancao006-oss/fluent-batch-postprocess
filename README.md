@@ -1,58 +1,66 @@
-# Fluent 批处理与后处理
+# Fluent 批处理与后处理 v4.0
 
-给准备好的 Fluent 算例排队求解并集中保存选定结果。本版默认**仅写新的 `.dat.h5` 和结果清单**，有已启用的 Report File 时也保留原始监控。原始 Case 不改动、不复制；默认不导出动画和完整求解日志。
+Windows 工作站、有桌面的服务器和 Linux 单节点共用一个工具。图形界面和命令行使用同一套求解、配表、保存、后处理与示踪代码。默认保留原 Case 和历史 Data，燃烧求解另存 Data 与运行清单。
 
-| 场景 | 入口 |
-| --- | --- |
-| Windows 桌面或有图形桌面的 Windows 服务器（默认显示 Fluent 求解窗口） | [桌面版说明](desktop/使用说明.md)，双击 `desktop/Start.cmd` |
-| Linux 桌面操作 | [桌面版说明](desktop/使用说明.md)，使用 Tk 图形界面 |
-| 无人值守 Windows 服务器或 Linux 单节点 | [服务器版说明](server/服务器版使用说明.md)，使用 TOML |
+## 安装与启动
 
-## v3.4 运行中移出算例
+需要目标机器已安装 Fluent、有效许可证和 Python 3.11 或以上版本（建议 3.12）。图形界面需要 Tk。每台机器在解压目录各自建立环境，不要从别处复制虚拟环境或编译库。
 
-图形版批跑时选中还没启动的行，点「移出队列」。待跑、待后处理、待追加和已排入队尾的项都可以移出。当前计算照常进行，其余算例按原顺序继续。移出只取消本次排队，保留磁盘文件。误移后可重新添加并点「追加到本轮」。
+| 操作 | Windows | Linux |
+|---|---|---|
+| 首次安装依赖 | `py -3 setup_env.py` | `python3 setup_env.py` |
+| 仅检查环境 | `Start.cmd --doctor` | `.venv/bin/python run.py --doctor` |
+| 打开主窗口 | 双击 `Start.cmd` | 有图形会话时运行 `.venv/bin/python run.py` |
+| 无界面预检 | `Start.cmd config.toml --check` | `.venv/bin/python run.py config.toml --check` |
 
-一旦后台已开始准备该项，移出就会被拒绝。运行中已启动、已暂停和已完成的行受到保护。此功能适用于图形界面，命令行批次仍按 TOML 运行。
+Windows 的 `Start.cmd --menu` 打开原批处理菜单。以下示例使用当前环境的 Python。找不到 Fluent 时，在「运行与保存」选择本机程序或设置 `FLUENT_EXE`。自动检测会读取 Ansys 环境变量、PATH、常见安装位置和进程可用核数，核数仍受许可证限制。远程桌面可选 MSW 或后台运行。无显示环境使用命令行。
 
-## 便携版升级
+**从旧版迁移**　可直接解压到新目录。也可把旧目录拖到新版 `Update.cmd`，在旧安装旁生成统一版并复制自备的 references。旧配置保持在原处，传入原 TOML 绝对路径即可复用相对路径。已启动的旧批次仍由旧程序管理，无法在中途切换调度程序。
 
-等批次全部结束并退出批处理工具，将新版 ZIP **解压到单独目录**。Windows 把原 v3.1、v3.2、v3.2.1 或 v3.3 文件夹（含 `desktop`、`server`）拖到新版 `Update.cmd` 上，核对路径后按 Y。也可单独拖入其中一个程序目录。完成后从原来的入口启动。Linux 可执行 `python3 update.py "/path/to/old"`。
+## 常用操作
 
-升级器检查原程序的 SHA-256，只替换改动的 Python 程序，保留运行环境、配置、示例、说明、算例和已有结果。若版本不符或有本地修改会停止。要还原，把原目录中新生成的 `.backup-before-v3.4-…` 文件夹拖到同一个 `Update.cmd`，或把备份路径传给 `update.py`。请保留新版解压目录。
+1. 点「添加 Case」或「导入目录」。队列显示模型和压力。双击行可单独指定起始 Data、步数、PDF 表和结果目录。未指定 Data 的求解会初始化，确认是 FGM 的新算例会 Patch 进度变量。指定 Data 后直接读取已有解。
+2. 点「按压力匹配 PDF」，选择包含 Fluent 表格的目录，核对预览后应用。也可用「批量设置」对某一压力组指定原配表和步数。「归档目录」可按既有目录规则匹配待跑行。默认结果保存在 Case 旁。
+3. 点「开始批跑」。勾选需要的后处理模块后可随算随做。运行中可以暂停、继续、停算保存或移出尚未启动的任务。详见[监控和保存](REPORTS-V3.md)。
+4. **在其他工况仍计算时续算**　按 Ctrl 或 Shift 选中已保存行，点「选中结果续算」，输入新增步数，再点「追加到本轮」。新任务在本轮剩余任务之后启动。原始 Data 和已算行保留，结果使用新名称。再次续算时选最新完成的那一行。整个批次结束后，改点「开始批跑」。未确认的草稿不会自动执行。
+5. 重启后可用「读清单」打开对应的 `*-run/run.json`，选中后续算。手动选择起始 Data 时请核实其保存步。结果文件名中的 iter 数字是本次新增步数。不同版本的 Data 不应靠文件名猜测先后。
+6. 「论文后处理」支持本项目暖风机截面、周向、壁温和监测分析。可通过 `TECPLOT_EXE` 选择本机 Tecplot，未安装时可只输出数据与宏。实验参考文件自备，放在 `app/references`。工具不附带任何实验或燃烧数据。
 
-Windows 图形版求解时默认显示 Fluent 原生窗口。切到 Fluent 看控制台迭代、残差，以及 Case 中已启用的 Report Plots；启动确认框可明确切换前台/后台，运行中可点「显示 Fluent 窗口」。详见 [运行和监控说明](REPORTS-V3.md#v32运行时显示-fluent-窗口)。
+### FGM 与压力
 
-## 首次启动
+程序读取 CFF 中的预混火焰面类型、进度变量求解开关和 `operating-pressure`。在本项目零表压出口条件下用该工作压力分组。若存在额外表压或可变压力，请单独核实工况。文件名中的 Pa、kPa、MPa、bar、atm 可作提示。无需在文件名里添加 FGM，标签不会修改模型或边界。
 
-需安装并授权 Ansys Fluent，以及 Python 3.11 或更新版本（推荐 3.12）。从项目根目录运行 `py -3 setup_env.py desktop`（Windows）或 `python3 setup_env.py desktop`（Linux）；部署服务器版时将 `desktop` 换为 `server`。工具自动找本机 Fluent，也可手动指定程序或设置 `FLUENT_EXE`。不用复制旧电脑的虚拟环境。动画转换 MP4 需要系统 PATH 上的 FFmpeg；保存原生动画文件不需要 FFmpeg。
+自动配表读取 Fluent `.pdf` 或 `.pdf.gz` 文件头的 `pdf/initpressure`，要求与 Case 相差小于 1 Pa。同压优先原表名，只有一个可用候选时会列入预览。已手动指定的表保留。无匹配或有歧义的行要单独处理。相同压力不保证机理、燃料和热值相同，请核对原配表。命令行支持 [batch] 下的 `pdf_dir`，使用前请先执行 `--check`。
 
-## 算完后怎么打开？
+## 二次风示踪
 
-默认将 Data 放在原 Case 旁。首次同主名保存后，可在 Fluent 里用 **Read → Case & Data** 选择原始 CFF Case。启用的 Report Files 默认另有带唯一编号的同级副本。
+先检查燃烧场稳定性，保存配套 Case/Data。点「二次风示踪」，读取主队列已完成的结果，或选根目录后「扫描目录」。新案例沿用相同模板即可加入。目录扫描要求 Case 与 Data 在同一目录，并保留 Data 内部引用的 Case 名。结果在其他目录时可用主队列、读清单或命令行显式指定。多选后核实保存步、表目录、半径和截面，再点「开始示踪与出图」。每个工况用独立 Fluent 会话和源文件副本，在本机编译 UDF。可在本项结束后停止。燃烧续算仍选燃烧 Data，更新基场后要重新示踪。
 
-- 留空 GUI 全局和单项保存目录、结果名附加标签，CLI 省略 `output_root`、`output_folder`、`output_name`，即可使用默认路径。设置了输出目录时优先用该目录。
-- 同名 Data、运行归档或后处理目录已存在时另存 `run-a-iter500.dat.h5`，再重名追加 `-v2`、`-v3`。500 是本轮步数。队列内重复目标或手填的 CLI 输出名冲突会报错。运行期间若 Data 被占用，写出会失败并保留临时目录。
-- **续算需指定起始 Data**。旧解保留，同名自动读取仍指向原版本。打开新版本请选本次的 `run.json`，或先读 Case，再单独读对应 Data。旧 `Fluent_Results` 清单仍可打开，升级不会搬动历史结果。
-- GUI 对已记录且输入和设置相同的任务显示「已保存」。需要重新计算时可添加新的结果名标签。主动停止后保留带 `-stopped` 的部分结果，不占用正式名称。
+- **支持范围**　目前原生示踪只适配 Fluent 2024 R2 的稳态三维双精度、固定网格、单流体区 FGM 模板。要求质量流量入口 `inlet_air`、`inlet_air2`、`inlet_fuel` 和压力出口 `outlet`，使用 pdf-mixture、原项目湍流及材料设置，无既有 UDS 或其他编译 UDF。多排独立入口、其他版本、不同材料或网格结构需要专项验证。编译工作区需要英文无空格路径，必要时设 `FLUENT_TRACE_SCRATCH`。Windows 与 Linux 编译器和 Fluent 环境需在本机可用。
+- **计算方式**　仅二次风标 1，其余入口和出口回流标 0，壁面零通量，入口扩散关闭。冻结其余方程。扩散系数采用 μ/0.70 + μt/0.70，Schmidt 数为模型假设。先检查 3 步，再一阶最多 15 步、二阶最多 80 步。跑满二阶区间且未达目标时保留检查点并再算最多 50 步。
+- **结果**　打开输出目录的 `index.html`。每完成一项更新 `comparison.csv` 和汇总页，多组时按距孔心的距离对齐绘制曲线。单项包含 `secondary_UDS.cas.h5`、`secondary_UDS.dat.h5`、`source.json`、`check.json`、`sa-check.out`、`sections.csv` 及绝对、归一化云图 PNG/PDF。保留 libtr 和原配燃烧表，按单项目录作为工作目录重开。示踪云图使用真实网格切片，生成过程无需 Tecplot。
+- **分析范围**　按单排入口面积加权求孔心，默认 z 轴正向、中心在 x=y=0，中心半径 12 mm、截面半径 24 mm，孔后 3、7、10、20、32、42 mm。尺寸或孔位变化时可改，检查截面是否落在所研究的管段。超出网格或无正向通量时报告跳过。正向通量可能包含回流后重复穿越的气体。中心分配份额、中心来源质量分数和截面变异系数使用不同分母。仅在支持的 54 物种 FGM 布局和原配火焰面文件可用时重构 CO 与氧，缺失项留空并提示。分布重叠不代表化学消耗率。
+- **检查**　目标缩放残差 1e-10。通量偏差绝对值达到 0.5%、残差达到 1e-8、出口均值末 10 步峰峰值达到 1e-6、回流、监测不符或已冻结的求解变量变化会停止后续任务。通过保护检查仍需查看目标、越界和局部稳定性。标量步数不能计作燃烧步数。
 
-```text
-cases/
-├── run-a.cas.h5
-├── run-a.dat.h5
-└── run-a-run/
-    ├── run.json
-    ├── monitors/        # Case 中已启用且本次实际写出的 Report Files
-    ├── animations/      # 选择保存且本次实际生成的 Fluent 动画
-    └── solve.trn       # 选择保留完整求解日志时
+## 命令行
+
+见[配置与换机](CLI.md)和[示例 TOML](config.example.toml)。示例命令中的文件与任务号请替换为实际值。
+
+```sh
+python run.py --discover-cases input --output batch.toml
+python run.py batch.toml --check
+python run.py batch.toml
+# 当上面的命令仍在运行时，在第二个终端使用它打印的批次日志目录
+python run.py resume logs/本轮目录 --jobs 1 2 --steps 500
+python run.py trace --root input
+# 默认只检查。确认后在命令末尾加 --run
+python run.py trace --pair input/a.cas.h5 input/a.dat.h5 --pair input/b.cas.h5 input/b.dat.h5 --pdf-dir tables --processors 4
+# 用本工具生成的单项目录重新切片，无需求解
+python run.py trace --reanalyze Tracer_Results/本轮目录/case_001 --offsets 7 20 42
 ```
 
-桌面版点「打开结果清单」选择 `run.json`，自动找到原 Case 并验证指纹，再配上 Data。如移到另一台电脑，保留相对目录结构，或在界面中选择移过去的**同一个** Case。也可直接在 Fluent 依次 **File → Read → Case**（原始 Case）、**File → Read → Data**（本次结果）。外置的 FGM/PDF 表应一同保存。若 Case 只设了 Report Plot，或没有预设 Solution Animation，最终 Data 不能补出历史监控或动画。
-
-仅支持固定网格、稳态的 Data-only 求解；已有定常或瞬态 CFF Case/Data 可根据其本身设置做仅后处理。脚本不会忽略动态网格、自动网格调整或自定义执行命令再继续求解。若使用自定义 Fluent release、许可、图形驱动或 Linux 集群模块，建议先在目标机用一个短算例检查输出。
+续算请求由批次日志目录中的本地 SQLite 文件协调。仅接受已保存的求解任务号和新增步数。整组申请中有未完成或重复项会整组拒绝。继续任务按原任务号排序，在本轮结束后执行，继承原核数和输出配置。批次已结束时用原 Case 和保存的 Data 另建任务。
 
 ## 验证
 
-安装依赖后，在项目根目录执行 `python -m unittest discover -s tests -v`。测试模拟 Fluent 会话，覆盖 Data-only、原文件保护、结果重开、监控匹配、跨机发现和队列。安装 FFmpeg 时也验证真实的 MP4 转换；测试不代替带许可证的 Fluent 求解。
-
-
-- [v3：Report Files 同 Case 保存、批量设置与服务器升级](REPORTS-V3.md)
+在根目录运行 `python -m unittest discover -s tests -v`。自动测试使用生成文件和模拟求解器。实际移机后先做单案例测试，检查许可、原生读写、编译、监测和守恒。图形界面测试需要可用显示环境。

@@ -1,4 +1,3 @@
-import contextlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/"server"))
+sys.path.insert(0,str(ROOT/"app"))
 from portable import find_fluent
 import solver_batch as sb
 from run_outputs import RunOutputs, read_run_manifest, verify_data, place_no_replace, _make_video
@@ -269,7 +268,7 @@ class BatchTests(unittest.TestCase):
 
     def test_paper_labels_do_not_override_case_physics(self):
         import importlib.util
-        spec = importlib.util.spec_from_file_location("queue_paths", ROOT/"desktop"/"queue_paths.py")
+        spec = importlib.util.spec_from_file_location("queue_paths", ROOT/"app"/"queue_paths.py")
         mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
