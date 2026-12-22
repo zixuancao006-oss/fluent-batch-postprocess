@@ -42,6 +42,12 @@ class LiveQueueTests(unittest.TestCase):
         self.addCleanup(cpu.stop)
         self.app = gui.BatchWindow(root, gui.CompletionLog(self.work / "done"))
 
+    def tearDown(self):
+        # Each test owns a new Tk interpreter. Do not leak polling callbacks
+        # into a later test's modal event loop.
+        for callback in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+            self.root.after_cancel(callback)
+
     def case(self, name):
         case = self.work / (name+".cas.h5")
         case.touch()
