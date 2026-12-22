@@ -10,6 +10,7 @@ import threading
 import tkinter as tk
 from dataclasses import asdict, dataclass, field as dc_field, replace
 from pathlib import Path
+from multiprocessing import get_context
 from tempfile import NamedTemporaryFile
 from tkinter import filedialog, messagebox, ttk, simpledialog
 from case_info import inspect_case, name_pressure, verify_table, index_tables, match_table, table_files
@@ -20,7 +21,7 @@ from archive_dialog import (ArchiveSettings, config_path, load_settings, save_se
 from portable import available_cpus, discover_cases, find_fluent, open_folder, preferences_dir
 from run_outputs import MissingRunInput, RunOutputs, read_run_manifest
 from postprocess_batch import PostOptions, post_completed, process_saved_case, result_directory
-from solver_batch import IterationControl, QueueSlot, plan_stem
+from solver_batch import BatchJob, IterationControl, QueueSlot, plan_stem
 from windows_fluent_gui import WindowsFluentWindow, NativeWait
 
 
@@ -70,6 +71,32 @@ def positive_integer(text: str) -> int:
     return int(text)
 
 
+def parallel_limits(cores: str, cases: str, limit: int) -> tuple[int, int]:
+    try:
+        processors, sessions = positive_integer(cores.strip()), positive_integer(cases.strip())
+    except ValueError:
+        raise ValueError("每例核数和同时运行案例数都必须是正整数。") from None
+    if processors * sessions > limit:
+        raise ValueError(f"{sessions} 个案例 × {processors} 核需要 {sessions * processors} 核，"
+                         f"本机可用 {limit} 核。请减少同时运行案例数或每例核数。")
+    return processors, sessions
+
+
+def budget_label(parent, cores, cases, limit):
+    label = ttk.Label(parent)
+    def refresh(*_):
+        try:
+            p, n = parallel_limits(cores.get(), cases.get(), limit)
+        except ValueError:
+            label.configure(text=f"请调整分配（可用 {limit} 核）", foreground="#a52a2a")
+        else:
+            label.configure(text=f"最多用 {n*p} / {limit} 核", foreground=ACCENT)
+    for variable in (cores, cases):
+        variable.trace_add("write", refresh)
+    refresh()
+    return label
+
+
 def path_key(path: Path) -> str:
     return os.path.normcase(str(path.resolve()))
 
@@ -116,6 +143,8 @@ class ReadyRow:
     signature: list
     post_only: bool = False
     slot: QueueSlot = dc_field(default_factory=QueueSlot, compare=False)
+    control: IterationControl | None = dc_field(default=None, compare=False)
+    window: WindowsFluentWindow | None = dc_field(default=None, compare=False)
 
 
 class BatchWindow:
@@ -131,6 +160,9 @@ class BatchWindow:
         self.locked_rows: set[int] = set()
         self.default_iterations = tk.StringVar(value="500")
         self.default_processors = min(4, available_cpus())
+        self.max_sessions = 1
+        self.active_cases: dict[int, ReadyRow] = {}
+        self.parallel_errors = []
         self.processors = self.default_processors
         self.output_options = RunOutputs()
         self.show_fluent_gui = os.name == "nt"
@@ -153,7 +185,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v4.0 · 统一版")
+        root.title("Fluent 批处理与后处理 v4.1 · 统一版")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -178,6 +210,9 @@ class BatchWindow:
                 saved = obj.get("default_processors", obj.get("processors", self.default_processors))
                 if type(saved) is int and saved > 0:
                     self.default_processors = min(available_cpus(), saved)
+                count = obj.get("max_sessions", 1)
+                if type(count) is int and count > 0:
+                    self.max_sessions = count
             visible = obj.get("show_fluent_gui")
             if type(visible) is bool:
                 self.show_fluent_gui = visible
@@ -194,6 +229,7 @@ class BatchWindow:
                            "outputs":asdict(self.output_options),
                            "processors":self.default_processors,
                            "default_processors":self.default_processors,
+                           "max_sessions":self.max_sessions,
                            "processor_host":socket.gethostname(),
                            "show_fluent_gui":self.show_fluent_gui},handle,ensure_ascii=False,indent=2)
                 tmp=Path(handle.name)
@@ -217,10 +253,14 @@ class BatchWindow:
         anim_names=tk.StringVar(value="、".join(opt.animation_names))
         frequency=tk.StringVar(value=str(opt.animation_every));fps=tk.StringVar(value=str(opt.fps))
         default_cores=tk.StringVar(value=str(self.default_processors))
+        sessions=tk.StringVar(value=str(self.max_sessions))
         visible=tk.BooleanVar(value=self.show_fluent_gui)
         limit=available_cpus()
-        ttk.Label(frame,text=f"本机默认核数（1–{limit}）").grid(row=12,column=0,sticky="w",pady=4)
+        ttk.Label(frame,text=f"每个案例使用核数（1–{limit}）").grid(row=12,column=0,sticky="w",pady=4)
         ttk.Entry(frame,textvariable=default_cores,width=12).grid(row=12,column=1,sticky="w",padx=7)
+        ttk.Label(frame,text="同时运行案例数（1 为顺序运行）").grid(row=13,column=0,sticky="w",pady=4)
+        ttk.Spinbox(frame,from_=1,to=limit,textvariable=sessions,width=10).grid(row=13,column=1,sticky="w",padx=7)
+        budget_label(frame,default_cores,sessions,limit).grid(row=13,column=1,sticky="e",padx=7)
         for i,label,var in [(0,"Fluent 程序或安装目录（空＝自动）",path),(1,"全局输出目录（空＝Case 同级）",dest),
                             (4,"监控名称筛选（空＝全部已启用）",mon_names),(6,"动画名称筛选（空＝全部已定义）",anim_names),
                             (7,"动画每隔多少迭代（0＝沿用 Case）",frequency),(8,"MP4 播放帧率",fps)]:
@@ -253,9 +293,7 @@ class BatchWindow:
                 messagebox.showerror("本机预检",str(exc),parent=dialog)
         def commit():
             try:
-                processors=positive_integer(default_cores.get().strip())
-                if processors > limit:
-                    raise ValueError(f"本机最多可用 {limit} 核。")
+                processors,count=parallel_limits(default_cores.get(),sessions.get(),limit)
                 new=RunOutputs(monitors=monitors.get(),monitor_names=tuple(x.strip() for x in re.split(r"[、,，]",mon_names.get()) if x.strip()),
                                animations=animations.get(),animation_names=tuple(x.strip() for x in re.split(r"[、,，]",anim_names.get()) if x.strip()),
                                animation_every=int(frequency.get()),video=video.get(),fps=int(fps.get()),transcript=transcript.get(),
@@ -264,7 +302,8 @@ class BatchWindow:
                 messagebox.showerror("设置有误",str(exc),parent=dialog)
                 return
             self.output_options=new
-            self.default_processors=processors
+            self.default_processors=self.processors=processors
+            self.max_sessions=count
             self.show_fluent_gui=visible.get()
             self.fluent_path=Path(path.get().strip()).expanduser() if path.get().strip() else None
             self.output_root=Path(dest.get().strip()).expanduser() if dest.get().strip() else None
@@ -279,7 +318,7 @@ class BatchWindow:
             self.render()
             if saved:
                 mode = "显示 Fluent 原生窗口" if self.show_fluent_gui else "后台求解"
-                self.notice.set(f"已记住本机默认 {processors} 核，{mode}。")
+                self.notice.set(f"已记住同时运行 {count} 个案例，每例 {processors} 核，{mode}。")
         buttons=ttk.Frame(frame);buttons.grid(row=15,column=0,columnspan=3,sticky="e",pady=(12,0))
         ttk.Button(buttons,text="检查本机",command=check).pack(side="left",padx=5)
         ttk.Button(buttons,text="取消",command=dialog.destroy).pack(side="left",padx=5)
@@ -357,8 +396,9 @@ class BatchWindow:
         post_status.bind("<Configure>", lambda event: post_status.configure(wraplength=event.width))
         self.post_button = ttk.Button(options, text="后处理设置…", command=self.open_post_options)
         self.post_button.grid(row=0, column=4, sticky="e")
-        self.run_settings_button = ttk.Button(options, text="运行与保存…", command=self.open_run_settings)
+        self.run_settings_button = ttk.Button(options, command=self.open_run_settings)
         self.run_settings_button.grid(row=0,column=5,padx=(6,0),sticky="e")
+        self.update_run_label()
 
         queue_card = ttk.Frame(body, style="Card.TFrame", borderwidth=1, relief="solid")
         queue_card.grid(row=1, column=0, sticky="nsew")
@@ -406,7 +446,7 @@ class BatchWindow:
             ("index", "顺序", 58, 58), ("case", "输入 Case", 237, 130),
             ("model","模型",72,58), ("pressure","压力",96,74),
             ("iterations", "步数", 65, 55), ("route", "结果名", 195, 105),
-            ("folder", "保存目录", 314, 145), ("state", "状态", 96, 96),
+            ("folder", "保存目录", 290, 130), ("state", "状态 / 进度", 120, 120),
         ):
             anchor = "center" if width == minimum else "w"
             self.tree.heading(name, text=heading, anchor=anchor)
@@ -447,31 +487,55 @@ class BatchWindow:
             self.native_window_button.grid(row=0, column=4, sticky="ne", padx=(6, 0))
         self.update_iteration_buttons()
 
+    def update_run_label(self):
+        self.run_settings_button.configure(
+            text=f"运行与保存…（{self.max_sessions} 例 × {self.default_processors} 核）")
+
+    def selected_controls(self):
+        if not self.running or self.max_sessions == 1:
+            return self.iteration_control, self.native_window
+        selected = self.tree.selection()
+        if len(selected) == 1:
+            item = self.active_cases.get(id(self.rows[int(selected[0])]))
+            if item:
+                return item.control, item.window
+        return None, None
+
     def show_running_fluent(self) -> None:
-        window = self.native_window
+        _, window = self.selected_controls()
         if window is None or not window.reveal():
-            self.notice.set("当前没有可切换的 Fluent 窗口。确认已启动原生窗口模式，或等待 Fluent 启动完成。")
+            self.notice.set("请选中一个已启动原生窗口的运行中案例。")
 
     def update_iteration_buttons(self) -> None:
-        self.native_window_button.state(["!disabled"] if self.native_window is not None else ["disabled"])
-        active, state = self.iteration_control.status()
+        control, window = self.selected_controls()
+        parallel = self.running and self.max_sessions > 1
+        self.native_window_button.state(["!disabled"] if window is not None else ["disabled"])
+        active, state = control.status() if control else (False, "")
         enabled = active and state != "stop"
         label = {"pause": "取消暂停", "paused": "继续"}.get(state, "暂停")
-        self.pause_button.configure(text=label)
+        self.pause_button.configure(text=label + ("选中项" if parallel else ""))
+        self.stop_button.configure(text="停止选中项并保存" if parallel else "停止迭代并保存")
         for button in (self.pause_button, self.stop_button):
             button.state(["!disabled"] if enabled else ["disabled"])
 
     def toggle_pause(self) -> None:
-        self.iteration_control.toggle_pause()
-        active, state = self.iteration_control.status()
+        control, _ = self.selected_controls()
+        if not control:
+            return
+        control.toggle_pause()
+        active, state = control.status()
         if active and state != "stop":
             self.notice.set("等待当前小段迭代完成后暂停。" if state == "pause" else "已请求继续当前 Case。")
         self.update_iteration_buttons()
 
     def stop_iterations(self) -> None:
-        self.iteration_control.stop()
-        if self.iteration_control.status()[1] == "stop":
-            self.notice.set("已请求停止：当前小段结束后保存，后续 Case 不会自动启动。")
+        control, _ = self.selected_controls()
+        if not control:
+            return
+        control.stop()
+        if control.status()[1] == "stop":
+            self.notice.set("已请求停止选中项并保存，其他案例继续，空位会自动补入下一项。" if self.max_sessions > 1
+                            else "已请求停止：当前小段结束后保存，后续 Case 不会自动启动。")
         self.update_iteration_buttons()
 
     def selected_index(self) -> int | None:
@@ -1016,6 +1080,11 @@ class BatchWindow:
         except (ValueError, OSError) as error:
             return None, "待处理", str(error)
 
+    @staticmethod
+    def progress_text(message):
+        match = re.match(r"已完成 (\d+) / (\d+) 步", message)
+        return f"{match[1]} / {match[2]}" if match else "运行中"
+
     def render(self, select: int | None = None) -> None:
         if select is None:
             select = self.selected_index()
@@ -1045,7 +1114,7 @@ class BatchWindow:
             elif current_state == "stopped":
                 current_state, tags = "已停止", ()
             elif current_state == "running":
-                current_state, tags = "运行中", ()
+                current_state, tags = self.progress_text(row.message), ()
             elif current_state == "error":
                 current_state, tags = "失败", ("problem",)
             else:
@@ -1067,7 +1136,6 @@ class BatchWindow:
             self.tree.focus(item)
             self.tree.see(item)
         self.selection_changed()
-        self.update_iteration_buttons()
 
     def selection_changed(self) -> None:
         index = self.selected_index()
@@ -1092,7 +1160,8 @@ class BatchWindow:
         self.trace_button.state(["disabled"] if self.running or self.tracing else ["!disabled"])
         if self.tracing:
             self.start_button.state(["disabled"])
-        self.run_settings_button.configure(text=f"运行与保存…（默认 {self.default_processors} 核）")
+        self.update_run_label()
+        self.update_iteration_buttons()
         self.run_settings_button.state(["disabled"] if self.running else ["!disabled"])
         self.manifest_button.state(["disabled"] if self.running else ["!disabled"])
         self.import_folder_button.state(["!disabled"])
@@ -1123,8 +1192,10 @@ class BatchWindow:
         self.details.set(details + (f"\n{row.message or message}" if row.message or message else ""))
 
     def append_to_active_batch(self) -> None:
-        # UI owns queue changes. The worker only receives a fixed list, so an
-        # active Fluent session is never edited or restarted by the import.
+        if self.max_sessions > 1 and self.parallel_errors:
+            self.notice.set("已有案例失败，请等当前案例结束后再开始新一轮。")
+            return
+        # The serial worker holds a fixed list. Parallel workers only own their assigned row.
         seen = {path_key(item.data_out) for item in (*self.ready, *self.next_wave)
                 if item.slot.status() != "removed"}
         new = []
@@ -1143,9 +1214,13 @@ class BatchWindow:
         for item in new:
             self.locked_rows.add(id(item.row))
             item.row.state = "queued"
-            item.row.message = f"当前批次保存完成后继续，沿用本轮 {self.processors} 核。"
-        self.next_wave.extend(new)
-        self.render()
+            item.row.message = f"已排队，沿用本轮每例 {self.processors} 核。"
+        if self.max_sessions > 1:
+            self.ready.extend(new)
+            self.fill_sessions()
+        else:
+            self.next_wave.extend(new)
+            self.render()
         self.notice.set(f"已确认追加 {len(new)} 项。当前任务不受影响。")
 
     def start_batch(self) -> None:
@@ -1195,13 +1270,17 @@ class BatchWindow:
         self.running = True
         self.notice.set(f"正在准备 Fluent，待处理 {len(ready_rows)} 个算例。")
         self.render()
-        threading.Thread(target=self.run_worker, args=(ready_rows,), name="fluent-batch").start()
+        if self.max_sessions == 1:
+            threading.Thread(target=self.run_worker, args=(ready_rows,), name="fluent-batch").start()
+        else:
+            self.parallel_errors.clear()
+            self.fill_sessions()
 
     def confirm_run(self, rows: list[ReadyRow]) -> bool:
         dialog = tk.Toplevel(self.root)
         dialog.title("确认后处理" if all(item.post_only for item in rows) else "确认批跑")
         dialog.transient(self.root)
-        dialog.geometry("810x430")
+        dialog.geometry("840x470")
         dialog.configure(background=BG)
         dialog.grab_set()
         frame = ttk.Frame(dialog, padding=16)
@@ -1229,32 +1308,113 @@ class BatchWindow:
         preview.configure(state="disabled")
         accepted = False
         core_count = tk.StringVar(value=str(self.default_processors))
+        session_count = tk.StringVar(value=str(self.max_sessions))
         cpu_limit = available_cpus()
 
         def start() -> None:
             nonlocal accepted
             try:
-                processors = positive_integer(core_count.get().strip())
-                if processors > cpu_limit:
-                    raise ValueError(f"本进程最多可选 {cpu_limit} 核。")
-            except ValueError:
-                messagebox.showerror("求解核数有误", f"请输入 1 至 {cpu_limit} 的整数。", parent=dialog)
+                processors, count = parallel_limits(core_count.get(), session_count.get(), cpu_limit)
+            except ValueError as exc:
+                messagebox.showerror("并行设置有误", str(exc), parent=dialog)
                 return
             self.processors = processors
+            if (processors, count) != (self.default_processors, self.max_sessions):
+                self.default_processors, self.max_sessions = processors, count
+                if not self.save_preferences():
+                    messagebox.showwarning("设置仅本次生效", self.notice.get(), parent=dialog)
             self.batch_show_fluent_gui = show_gui.get() or msw.get()
             self.gui_driver = "msw" if solve and msw.get() else None
             accepted = True
             dialog.destroy()
 
+        ttk.Label(frame, text="启动后记住这两项设置。并行时每例独占一个 Fluent 会话，请确认许可证和内存充足。").pack(anchor="w", pady=(10, 0))
         controls = ttk.Frame(frame)
-        controls.pack(fill="x", pady=(12, 0))
-        ttk.Label(controls, text="求解核数").pack(side="left")
+        controls.pack(fill="x", pady=(8, 0))
+        ttk.Label(controls, text="同时运行案例数").pack(side="left")
+        ttk.Spinbox(controls, from_=1, to=cpu_limit, textvariable=session_count, width=5).pack(side="left", padx=8)
+        ttk.Label(controls, text="每例核数").pack(side="left")
         ttk.Entry(controls, textvariable=core_count, width=6, justify="center").pack(side="left", padx=(8, 0))
+        budget_label(controls, core_count, session_count, cpu_limit).pack(side="left", padx=10)
         ttk.Button(controls, text="启动 Fluent 并运行", command=start, style="Primary.TButton").pack(side="right")
         ttk.Button(controls, text="取消", command=dialog.destroy).pack(side="right", padx=(0, 6))
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         self.root.wait_window(dialog)
         return accepted
+
+    def make_job(self, item: ReadyRow, *, parallel=False) -> BatchJob:
+        row = item.row
+        if row.resume_stamp and (not row.data or [file_stamp(row.case), file_stamp(row.data)] != row.resume_stamp):
+            raise ValueError(f"续算前文件有变动，请重新核对 {row.case.name}")
+        slot = None if parallel else item.slot
+        if item.post_only:
+            return BatchJob(item.case_out, item.data_out, 0, item.data_out.parent, item.stem,
+                            "", post_only=True, pdf_table=row.pdf_table, slot=slot)
+        return BatchJob(row.case, row.data, item.iterations, item.data_out.parent, item.stem,
+                        row.model, pdf_table=row.pdf_table, outputs=self.report_options(row), slot=slot)
+
+    def verify_native(self, cortex_pid, host_pid, report):
+        window = WindowsFluentWindow(cortex_pid, host_pid)
+        waiting = NativeWait(window, preferences_dir(), self.gui_driver)
+        waiting.run(lambda text: report(-1, "info", text),
+                    lambda req: self.events.put((-1, "native_wait", req)))
+        return window
+
+    def fill_sessions(self):
+        """Only Tk admits queued jobs. Keep ready indices stable across removals."""
+        for index, item in enumerate(self.ready):
+            if len(self.active_cases) >= self.max_sessions or self.parallel_errors or any(
+                    active.row.state == "error" for active in self.active_cases.values()):
+                break
+            if not item.slot.claim():
+                continue
+            self.active_cases[id(item.row)] = item
+            item.row.state = "post_running" if item.post_only else "running"
+            item.row.message = f"正在启动独立 Fluent，每例 {self.processors} 核。"
+            try:
+                item.control = IterationControl(get_context("spawn"))
+                threading.Thread(target=self.monitor_case, args=(index, item),
+                                 name=f"fluent-monitor-{index + 1}").start()
+            except Exception as exc:
+                self.events.put((index, "error", str(exc)))
+                self.events.put((index, "case_exit", "error"))
+                break
+        self.render()
+
+    def monitor_case(self, index, item):
+        def report(i, status, message):
+            self.events.put((i, status, message))
+
+        def verify(cortex_pid, host_pid):
+            window = self.verify_native(cortex_pid, host_pid, report)
+            report(index, "case_window", window)
+
+        result = "error"
+        try:
+            from parallel_batch import ParallelJob, run_gui_case
+            job = ParallelJob(self.make_job(item, parallel=True), self.processors, self.post_options)
+            mode = "gui" if self.batch_show_fluent_gui and not item.post_only else None
+            result = run_gui_case(index, job, report, control=item.control, ui_mode=mode,
+                                  fluent_path=self.fluent_path, gui_driver=self.gui_driver, verify_window=verify)
+        except Exception as exc:
+            report(index, "error", str(exc) or type(exc).__name__)
+        finally:
+            report(index, "case_exit", result)
+
+    def case_exited(self, item, result):
+        self.active_cases.pop(id(item.row))
+        item.control = item.window = None
+        if result == "error":
+            self.parallel_errors.append(f"{item.row.case.name}：{item.row.message}")
+        self.fill_sessions()
+        if self.active_cases:
+            if self.parallel_errors:
+                self.notice.set("有案例失败，已停止启动新任务。其余已启动的案例继续运行。")
+            return
+        if self.parallel_errors:
+            self.events.put((-1, "batch_error", "\n".join(self.parallel_errors)))
+        else:
+            self.events.put((-1, "batch_done", "并行批次已结束，请查看各行状态与保存路径。"))
 
     def run_worker(self, rows: list[ReadyRow]) -> None:
         artifacts = set()
@@ -1265,11 +1425,7 @@ class BatchWindow:
             if os.name != "nt" or mode != "gui":
                 return
             props = solver.connection_properties
-            window = WindowsFluentWindow(props.cortex_pid, getattr(props,"fluent_host_pid",None))
-            waiting = NativeWait(window,preferences_dir(),self.gui_driver)
-            waiting.run(lambda text:report(-1,"info",text),
-                        lambda req:self.events.put((-1,"native_wait",req)))
-            self.native_window = window
+            self.native_window = self.verify_native(props.cortex_pid, getattr(props, "fluent_host_pid", None), report)
             report(-1, "info", "已检测到 Fluent 原生窗口。可点「显示 Fluent 窗口」查看。")
         def report(index: int, status: str, message: str) -> None:
             if status=="artifact_warning":
@@ -1277,18 +1433,9 @@ class BatchWindow:
             self.events.put((index, status, message))
 
         try:
-            from solver_batch import BatchJob, run_batch
+            from solver_batch import run_batch
 
-            for item in rows:
-                r = item.row
-                if r.resume_stamp and (not r.data or [file_stamp(r.case),file_stamp(r.data)] != r.resume_stamp):
-                    raise ValueError(f"续算前文件有变动，请重新核对 {r.case.name}")
-            jobs = [BatchJob(item.case_out, item.data_out, 0, item.data_out.parent, item.stem,
-                             "", post_only=True, pdf_table=item.row.pdf_table, slot=item.slot) if item.post_only else
-                    BatchJob(item.row.case, item.row.data, item.iterations, item.data_out.parent,
-                             item.stem, item.row.model, pdf_table=item.row.pdf_table, outputs=self.report_options(item.row),
-                             slot=item.slot)
-                    for item in rows]
+            jobs = [self.make_job(item) for item in rows]
             mode = "gui" if self.batch_show_fluent_gui and any(not job.post_only for job in jobs) else None
             if self.post_options.selected:
                 warned = set()
@@ -1344,10 +1491,20 @@ class BatchWindow:
                     continue
                 if index >= 0:
                     item = self.ready[index]
+                    if status == "case_window":
+                        item.window = message
+                        self.update_iteration_buttons()
+                        continue
+                    if status == "case_exit":
+                        self.case_exited(item, message)
+                        continue
                     item.row.message = message
                     if status == "progress":
                         if item.row.state == "running":
-                            self.notice.set(message)
+                            position = next(i for i, row in enumerate(self.rows) if row is item.row)
+                            self.tree.set(str(position), "state", self.progress_text(message))
+                            if self.max_sessions == 1 or self.selected_index() == position:
+                                self.notice.set(f"{item.row.case.name} · {message}")
                             self.update_iteration_buttons()
                             continue
                         status = "running"
@@ -1382,6 +1539,8 @@ class BatchWindow:
                     self.next_wave = []
                     self.locked_rows.clear()
                     self.running = False
+                if index >= 0 and self.max_sessions > 1:
+                    message = f"{self.ready[index].row.case.name} · {message}"
                 self.notice.set(message)
                 self.render()
                 if status == "batch_error":

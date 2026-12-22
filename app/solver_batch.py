@@ -68,10 +68,28 @@ Report = Callable[[int, str, str], None]
 
 class IterationControl:
     """Worker-owned solver; the Tk thread only signals at verified chunk boundaries."""
-    def __init__(self):
-        self._cv = Condition()
-        self._state = "running"
-        self._active = False
+    _states = ("running", "pause", "paused", "stop")
+
+    def __init__(self, context=None):
+        # Keep the same boundary protocol for local threads and spawned solvers.
+        self._cv = context.Condition() if context else Condition()
+        self._flags = context.RawArray("b", 2) if context else [0, 0]
+
+    @property
+    def _state(self):
+        return self._states[self._flags[0]]
+
+    @_state.setter
+    def _state(self, value):
+        self._flags[0] = self._states.index(value)
+
+    @property
+    def _active(self):
+        return bool(self._flags[1])
+
+    @_active.setter
+    def _active(self, value):
+        self._flags[1] = value
 
     def status(self) -> tuple[bool, str]:
         with self._cv:

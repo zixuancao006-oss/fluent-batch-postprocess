@@ -1,5 +1,6 @@
 """Offline Windows GUI regressions. No Fluent solver is started."""
 import json
+from multiprocessing import get_context
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -9,6 +10,16 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 import fluent_batch as gui
+
+
+def wait_at_boundary(control, ready, proceed, paused):
+    control.start()
+    ready.set()
+    if not proceed.wait(10):
+        raise TimeoutError
+    if control.boundary(paused.set):
+        raise AssertionError("unexpected resume")
+    control.finish()
 
 
 class LiveQueueTests(unittest.TestCase):
@@ -265,6 +276,122 @@ class LiveQueueTests(unittest.TestCase):
         with patch.object(gui.socket,"gethostname",return_value="another-machine"):
             self.app.read_preferences()
         self.assertEqual(self.app.default_processors,4)
+
+    def test_parallel_defaults_reopen_edit_and_reject_oversubscription(self):
+        self.assertEqual(self.app.max_sessions, 1)
+        for count in (2, 3, 1):
+            self.app.open_run_settings()
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            frame = dialog.winfo_children()[0]
+            spin = next(w for w in frame.winfo_children() if isinstance(w, gui.ttk.Spinbox))
+            apply = frame.grid_slaves(row=15)[0].winfo_children()[-1]
+            for invalid in ("0", "-1", "1.5", "29"):
+                spin.set(invalid)
+                with patch.object(gui.messagebox, "showerror") as error:
+                    apply.invoke()
+                    error.assert_called_once()
+            spin.set(str(count))
+            apply.invoke()
+            self.app.max_sessions = 99
+            self.app.read_preferences()
+            self.assertEqual(self.app.max_sessions, count)
+        with self.assertRaises(ValueError):
+            gui.parallel_limits("25", "3", 56)
+        self.assertEqual(gui.parallel_limits("25", "2", 56), (25, 2))
+
+    def test_confirm_remembers_only_accepted_settings(self):
+        item = self.running_with(self.case("test"))
+        def confirm(accept, value):
+            def click():
+                dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+                controls = dialog.winfo_children()[0].winfo_children()[-1]
+                spin = next(w for w in controls.winfo_children() if isinstance(w, gui.ttk.Spinbox))
+                spin.set(str(value))
+                controls.winfo_children()[-2 if accept else -1].invoke()
+            self.root.after(20, click)
+            self.assertEqual(self.app.confirm_run([item]), accept)
+        confirm(True, 2)
+        confirm(False, 5)
+        self.app.read_preferences()
+        self.assertEqual(self.app.max_sessions, 2)
+
+    def test_parallel_refill_skip_removed_and_stop_selected(self):
+        self.app.add_to_queue([self.case(k) for k in "abc"], post_only=False)
+        self.app.max_sessions = 2
+        with patch.object(self.app, "confirm_run", return_value=True), patch.object(gui.threading, "Thread") as thread:
+            self.app.start_batch()
+            a, b, c = self.app.ready
+            self.assertEqual(thread.call_count, 2)
+            self.assertIsNone(self.app.make_job(a, parallel=True).slot)
+            self.app.render(2)
+            self.app.remove_case()
+            self.assertEqual(c.slot.status(), "removed")
+            self.app.add_to_queue([self.case("d")], post_only=False)
+            self.app.start_batch()
+            d = self.app.ready[-1]
+            self.assertEqual(thread.call_count, 2)
+            a.control.start()
+            b.control.start()
+            self.app.render(1)
+            self.app.pause_button.invoke()
+            self.assertEqual(b.control.status(), (True, "pause"))
+            self.app.stop_button.invoke()
+            self.assertEqual(b.control.status(), (True, "stop"))
+            self.assertEqual(a.control.status(), (True, "running"))
+            self.app.events.put((1, "partial_saved", "partial"))
+            self.app.events.put((1, "case_exit", "partial_saved"))
+            self.app.events.put((0, "progress", "已完成 10 / 500 步"))
+            self.app.handle_events()
+            self.assertEqual(thread.call_count, 3)
+            self.assertEqual(d.slot.status(), "started")
+            self.assertEqual(self.app.tree.set("0", "state"), "10 / 500")
+            for index in (3, 0):
+                item = self.app.ready[index]
+                item.data_out.write_bytes(b"saved")
+                self.app.events.put((index, "saved", "done"))
+                self.app.events.put((index, "case_exit", "saved"))
+            self.app.handle_events()
+            self.assertFalse(self.app.active_cases)
+            self.assertFalse(self.app.running)
+            self.assertEqual(d.row.saved_data, d.data_out)
+            self.assertEqual(b.row.state, "partial_saved")
+
+    def test_failed_case_stops_admission_but_preserves_other_solver(self):
+        self.app.add_to_queue([self.case(k) for k in "abc"], post_only=False)
+        self.app.max_sessions = 2
+        with patch.object(self.app, "confirm_run", return_value=True), patch.object(gui.threading, "Thread") as thread:
+            self.app.start_batch()
+            self.app.events.put((0, "error", "launch failed"))
+            self.app.events.put((0, "case_exit", "error"))
+            self.app.handle_events()
+            self.assertTrue(self.app.running)
+            self.assertEqual(thread.call_count, 2)
+            self.app.events.put((1, "stopped", "done"))
+            self.app.events.put((1, "case_exit", "stopped"))
+            with patch.object(gui.messagebox, "showerror"):
+                self.app.handle_events()
+            self.assertFalse(self.app.running)
+            self.assertEqual(self.app.rows[2].state, "unstarted")
+
+    def test_control_crosses_spawn_boundary(self):
+        ctx = get_context("spawn")
+        control = gui.IterationControl(ctx)
+        ready, proceed, paused = (ctx.Event() for _ in range(3))
+        process = ctx.Process(target=wait_at_boundary, args=(control, ready, proceed, paused))
+        process.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            control.toggle_pause()
+            proceed.set()
+            self.assertTrue(paused.wait(10))
+            self.assertEqual(control.status(), (True, "paused"))
+        finally:
+            control.stop()
+            proceed.set()
+            process.join(10)
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(control.status(), (False, "stop"))
+        process.close()
 
 
 if __name__ == "__main__":

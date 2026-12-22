@@ -18,7 +18,7 @@ class ParallelJob:
     post: PostOptions = PostOptions()
 
 
-_TERMINAL_STATES = {"saved", "post_saved", "post_warning", "error"}
+_TERMINAL_STATES = {"saved", "post_saved", "post_warning", "error", "stopped", "partial_saved"}
 
 
 @dataclass
@@ -29,7 +29,8 @@ class _RunningJob:
     state: str | None = None
 
 
-def _worker(item: ParallelJob, sender: Connection, ui_mode: str | None, fluent_path) -> None:
+def _worker(item: ParallelJob, sender: Connection, ui_mode: str | None, fluent_path,
+            control=None, gui_driver=None) -> None:
     """Run one independent solver and any requested postprocessing in its owner process."""
     state = None
 
@@ -53,7 +54,18 @@ def _worker(item: ParallelJob, sender: Connection, ui_mode: str | None, fluent_p
         report(index, "post_warning" if failed else "post_saved",
                f"生成 {saved} 项，待检查 {failed} 项\n{folder}")
 
+    def on_started(solver, mode):
+        if os.name == "nt" and mode == "gui":
+            props = solver.connection_properties
+            sender.send((0, "native_pids", (props.cortex_pid, getattr(props, "fluent_host_pid", None))))
+            # The desktop must verify this instance before the child reads its Case.
+            error = sender.recv()
+            if error:
+                raise RuntimeError(error)
+
     options = {"processors": item.processors, "fluent_path": fluent_path}
+    if control is not None:
+        options.update(control=control, gui_driver=gui_driver, on_solver_started=on_started)
     if ui_mode is not None:
         options["ui_mode"] = ui_mode
     try:
@@ -95,9 +107,10 @@ def _validate_jobs(jobs: list[ParallelJob], core_budget: int, report: Report,
     return pending
 
 
-def _start(context, index: int, item: ParallelJob, ui_mode: str | None, fluent_path) -> _RunningJob:
-    receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(target=_worker, args=(item, sender, ui_mode, fluent_path),
+def _start(context, index: int, item: ParallelJob, ui_mode: str | None, fluent_path,
+           control=None, gui_driver=None) -> _RunningJob:
+    receiver, sender = context.Pipe(duplex=control is not None)
+    process = context.Process(target=_worker, args=(item, sender, ui_mode, fluent_path, control, gui_driver),
                               name=f"fluent-case-{index + 1}")
     try:
         process.start()
@@ -145,6 +158,32 @@ def _finish(index: int, running: _RunningJob, report: Report) -> str:
     running.receiver.close()
     running.process.close()
     return state
+
+
+def run_gui_case(index, item, report, *, control, ui_mode, fluent_path, gui_driver, verify_window):
+    """One desktop monitor thread per child. Never send Tk objects or QueueSlot locks."""
+    running = _start(get_context("spawn"), index, item, ui_mode, fluent_path, control, gui_driver)
+
+    def relay(i, status, message):
+        if status != "native_pids":
+            report(i, status, message)
+            return
+        try:
+            verify_window(*message)
+        except Exception as exc:
+            running.receiver.send(str(exc) or type(exc).__name__)
+        else:
+            running.receiver.send(None)
+
+    try:
+        while not running.receiver.closed and running.receiver.poll(None):
+            _drain(index, running, relay)
+    except BaseException:
+        running.receiver.close()
+        running.process.join()
+        running.process.close()
+        raise
+    return _finish(index, running, relay)
 
 
 def _wait_for_workers(handles):
