@@ -33,9 +33,10 @@ def _checkbox_image(parent: tk.Tk, *, selected: bool, disabled: bool) -> tk.Phot
     return image
 
 
-def _configure_module_checkbox(parent: tk.Tk) -> None:
+def configure_checkboxes(parent: tk.Tk) -> None:
+    """Use the same tick for all checkbuttons instead of clam's selected X."""
     style = ttk.Style(parent)
-    element = "PostModule.indicator"
+    element = "BatchTick.indicator"
     if element in style.element_names():
         return
 
@@ -44,10 +45,10 @@ def _configure_module_checkbox(parent: tk.Tk) -> None:
     empty_disabled = _checkbox_image(parent, selected=False, disabled=True)
     ticked_disabled = _checkbox_image(parent, selected=True, disabled=True)
     # Tk style elements refer to image names, so keep the images for the main window's lifetime.
-    parent._post_checkbox_images = (empty, ticked, empty_disabled, ticked_disabled)
+    parent._batch_checkbox_images = (empty, ticked, empty_disabled, ticked_disabled)
     style.element_create(element, "image", empty, ("disabled", "selected", ticked_disabled),
                          ("disabled", empty_disabled), ("selected", ticked))
-    style.layout("Module.TCheckbutton", [
+    style.layout("TCheckbutton", [
         ("Checkbutton.padding", {"sticky": "nswe", "children": [
             (element, {"side": "left", "sticky": ""}),
             ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
@@ -58,7 +59,7 @@ def _configure_module_checkbox(parent: tk.Tk) -> None:
 
 
 def choose_post_options(parent: tk.Tk, current: PostOptions) -> PostOptions | None:
-    _configure_module_checkbox(parent)
+    configure_checkboxes(parent)
     dialog = tk.Toplevel(parent)
     dialog.title("后处理模块")
     dialog.transient(parent)

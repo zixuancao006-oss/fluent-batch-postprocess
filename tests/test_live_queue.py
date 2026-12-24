@@ -219,6 +219,22 @@ class LiveQueueTests(unittest.TestCase):
         self.assertFalse(self.app.running)
         self.assertFalse(self.app.locked_rows)
 
+    def test_settings_and_modules_use_same_tick(self):
+        style = gui.ttk.Style(self.root)
+        for name in ("TCheckbutton", "Module.TCheckbutton"):
+            self.assertIn("BatchTick.indicator", str(style.layout(name)))
+        self.app.open_run_settings()
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+        frame = dialog.winfo_children()[0]
+        boxes = [w for w in frame.winfo_children() if isinstance(w, gui.ttk.Checkbutton)]
+        self.assertEqual(len(boxes), 6)
+        for box in boxes:
+            original = box.instate(["selected"])
+            box.invoke()
+            self.assertNotEqual(box.instate(["selected"]), original)
+            box.invoke()
+            self.assertEqual(box.instate(["selected"]), original)
+
     def test_visible_mode_is_saved_and_worker_forwards_it(self):
         self.app.show_fluent_gui = True
         self.app.open_run_settings()

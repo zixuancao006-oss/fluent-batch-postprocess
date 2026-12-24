@@ -185,7 +185,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v4.1 · 统一版")
+        root.title("Fluent 批处理与后处理 v4.1.1 · 统一版")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -325,8 +325,11 @@ class BatchWindow:
         ttk.Button(buttons,text="应用",command=commit,style="Primary.TButton").pack(side="left")
 
     def configure_styles(self) -> None:
+        from postprocess_dialog import configure_checkboxes
+
         style = ttk.Style(self.root)
         style.theme_use("clam")
+        configure_checkboxes(self.root)
         style.configure(".", font=(FONT, 10), foreground=INK, bordercolor=BORDER,
                         lightcolor=BORDER, darkcolor=BORDER)
         style.configure("TFrame", background=BG)
@@ -343,6 +346,8 @@ class BatchWindow:
         style.configure("TNotebook.Tab", padding=(13, 7), background="#e2ebf2", foreground=MUTED)
         style.map("TNotebook.Tab", background=[("selected", SURFACE), ("active", "#edf5f7")],
                   foreground=[("selected", "#08645d")])
+        style.configure("TCheckbutton", background=BG, padding=(2, 2))
+        style.map("TCheckbutton", background=[("active", "#e0f1ef")])
         style.configure("Module.TCheckbutton", background=SURFACE, padding=(3, 4))
         style.map("Module.TCheckbutton", background=[("active", "#eaf6f3")])
         style.configure("TLabelframe", background=BG, bordercolor=BORDER)
