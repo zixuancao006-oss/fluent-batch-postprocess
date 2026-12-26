@@ -136,7 +136,7 @@ class _StoppedRun(Exception):
 
 
 def _controlled_iterations(solver, requested: int, control: IterationControl, report, index: int,
-                           *, read_iteration, suffix: str = "") -> int:
+                           *, read_iteration, suffix: str = "", observe=None) -> int:
     base = read_iteration()
     actual = 0
     control.start()
@@ -153,6 +153,8 @@ def _controlled_iterations(solver, requested: int, control: IterationControl, re
                 raise RuntimeError(f"Fluent 迭代计数异常：实测 {verified}，本阶段应为 {actual + steps}。"
                                    "为避免发布未经确认的结果，队列已停止。")
             actual = verified
+            if observe and (actual % 50 == 0 or actual == requested):
+                observe(actual, base)
             report(index, "progress", f"已完成 {actual} / {requested} 步{suffix}")
         return actual
     finally:
@@ -502,8 +504,13 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
             if control is None:
                 settings.solution.run_calculation.iterate(iter_count=job.iterations)
             else:
+                from quality import screen
+                def observe(count, base):
+                    result = screen(stage)
+                    result.update(start=base, current=base+count)
+                    report(index, "quality", result)
                 actual = _controlled_iterations(solver, job.iterations, control, report, index,
-                                                read_iteration=_iteration_reader(solver), suffix=suffix)
+                                                read_iteration=_iteration_reader(solver), suffix=suffix, observe=observe)
         finally:
             settings.file.stop_transcript()
         if control is None:
@@ -666,6 +673,9 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                         issues = _run_one(solver, job, setup, stage, report, index, install.release,
                                           visible_gui=launch_ui == "gui", control=control)
                         case_out, data_out = job.case, _result_paths(job)[0]
+                        if control is not None:
+                            from quality import screen
+                            report(index, "quality", screen(stage, job.case, data_out))
                         report(index, "saved", str(data_out))
                         if issues:
                             report(index, "artifact_warning", "；".join(issues))

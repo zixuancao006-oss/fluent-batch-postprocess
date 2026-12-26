@@ -89,7 +89,8 @@ def pair(c, d):
         return r
     with h5py.File(d) as h:
         ref = Path(get(h, "Case File").replace("\\", "/")).name
-        require(ref.lower() == c.name.lower(), "内部 Case 引用不一致")
+        from case_info import verify_reference
+        verify_reference(c, d, ref)
         cells = h["results/1/phase-1/cells"]
         require("SV_UDS_0" not in cells, "Data 已有 UDS")
         for k in ["U", "V", "W", "FMEAN", "PREMIXC", "H", "MU_T"]:
@@ -358,6 +359,15 @@ def candidates(root):
             except (ValueError, OSError, KeyError, IndexError):
                 continue
             case = cases.get(os.path.normcase(str(folder / name)))
+            if case is None:
+                candidate = cases.get(os.path.normcase(str(folder / (data.name[:-7] + ".cas.h5"))))
+                if candidate:
+                    from case_info import verify_reference
+                    try:
+                        verify_reference(candidate, data, name)
+                        case = candidate
+                    except (OSError, ValueError):
+                        continue
             if case:
                 yield case, data
 

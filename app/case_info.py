@@ -139,6 +139,35 @@ def table_files(root):
     return [p for p in root.rglob("*") if p.is_file() and p.name.lower().endswith((".pdf", ".pdf.gz"))]
 
 
+def verify_reference(case, data, ref):
+    """Accept renamed pairs only when BOTH files and the old name match the same ledger."""
+    if ref.casefold() == case.name.casefold():
+        return
+    import csv
+    from run_outputs import fingerprint
+    if case.parent == data.parent and case.name[:-7] == data.name[:-7]:
+        for folder in list(case.parents)[:4]:
+            ledger = folder / "文件核验.csv"
+            if not ledger.is_file():
+                continue
+            with ledger.open(encoding="utf-8-sig", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            def find(path):
+                tail = path.relative_to(folder).as_posix().casefold()
+                matches = [r for r in rows if (r.get("统一路径") or "").replace("\\", "/").casefold().endswith("/" + tail)]
+                if not matches:
+                    return []
+                sha = fingerprint(path, hash_file=True)["sha256"]
+                return [r for r in matches if r.get("新SHA256") == sha and r.get("旧号")]
+            ids = {a["旧号"] for a in find(case)
+                   if (a.get("原始路径") or "").replace("\\", "/").split("/")[-1].casefold() == ref.casefold()}
+            if ids and any(b["旧号"] in ids and (b.get("Data内部Case") or "").casefold() == ref.casefold()
+                           for b in find(data)):
+                return
+            break
+    raise ValueError(f"起始 Data 引用 {ref}，与 {case.name} 不匹配，未通过历史配对核验。")
+
+
 def verify_pair(case, data):
     """Use stored Case identity, including published manifest if present."""
     if not data.name.lower().endswith(".dat.h5"):
@@ -148,8 +177,7 @@ def verify_pair(case, data):
     with h5py.File(data) as f:
         if "settings/Case File" in f:
             ref = f["settings/Case File"][0].decode().replace("\\", "/").rsplit("/", 1)[-1]
-            if ref.casefold() != case.name.casefold():
-                raise ValueError(f"起始 Data 引用 {ref}，与 {case.name} 不匹配")
+            verify_reference(case, data, ref)
     manifest = data.with_name(data.name[:-7] + "-run") / "run.json"
     if manifest.exists():
         import json

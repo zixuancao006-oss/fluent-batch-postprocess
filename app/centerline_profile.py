@@ -238,8 +238,8 @@ def read_centerline(case_path: Path, data_path: Path) -> np.ndarray:
     case_path = Path(case_path)
     with h5py.File(case_path, "r") as case, h5py.File(data_path, "r") as data:
         case_ref = data["settings/Case File"][0].decode().replace("\\", "/").rsplit("/", 1)[-1]
-        if case_ref != case_path.name:
-            raise ValueError(f"Data 引用的 Case 是 {case_ref}，当前选择的是 {case_path.name}")
+        from case_info import verify_reference
+        verify_reference(case_path, Path(data_path), case_ref)
         mesh = case["meshes/1"]
         phase = data["results/1/phase-1"]
         first_cell, last_cell = _fluid_cell_range(case, mesh)

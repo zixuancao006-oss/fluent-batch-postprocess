@@ -15,6 +15,7 @@ from tempfile import NamedTemporaryFile
 from tkinter import filedialog, messagebox, ttk, simpledialog
 from case_info import inspect_case, name_pressure, verify_table, index_tables, match_table, table_files
 
+from quality import inspect_saved, summary as quality_summary
 from queue_paths import Route, portable_route, resolve, default_archive_roots
 from archive_dialog import (ArchiveSettings, config_path, load_settings, save_settings,
                             choose_archive_settings, initial_directory)
@@ -58,6 +59,7 @@ class CaseRow:
     saved_stamp: list | None = None
     resume_stamp: list | None = None
     overwrite_data: bool = False
+    quality: dict | None = None
 
     def refresh_route(self, output_root: Path | None = None) -> None:
         self.route = portable_route(
@@ -218,7 +220,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v4.2.0 · 统一版")
+        root.title("Fluent 批处理与后处理 v4.3.0 · 统一版")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -473,7 +475,10 @@ class BatchWindow:
         ttk.Button(actions, text="按压力匹配 PDF…", command=self.assign_tables).pack(side="left",padx=6)
         ttk.Button(actions, text="选中结果续算…", command=self.resume_selection).pack(side="left")
         ttk.Button(actions,text="归档目录…",command=self.archive_options).pack(side="left",padx=6)
-        ttk.Label(actions,text="Ctrl / Shift 多选，可在运行中追加",style="CardMuted.TLabel").pack(side="left",padx=4)
+        ttk.Button(actions, text="质量筛查", command=self.check_quality).pack(side="left")
+        self.more = tk.Menu(actions, tearoff=False)
+        self.more.add_command(label="选中需观察的案例", command=self.select_watch)
+        ttk.Menubutton(actions, text="更多功能", menu=self.more).pack(side="left", padx=6)
         table = ttk.Frame(queue_card, style="Card.TFrame")
         table.grid(row=1, column=0, sticky="nsew")
         table.columnconfigure(0, weight=1)
@@ -780,6 +785,31 @@ class BatchWindow:
         ttk.Button(dialog,text="确认原配表并应用",command=apply,state="normal" if plan else "disabled").pack(side="right",padx=10,pady=8)
         ttk.Button(dialog,text="取消",command=dialog.destroy).pack(side="right")
 
+    def select_watch(self):
+        keys = [str(i) for i,r in enumerate(self.rows) if (r.quality or {}).get("label")=="需观察"]
+        self.tree.selection_set(*keys)
+        if keys:
+            self.tree.see(keys[0])
+        self.notice.set(f"已选 {len(keys)} 项需观察案例。异常项请单独复核。")
+
+    def check_quality(self):
+        items = []
+        for key in self.tree.selection() or self.tree.get_children():
+            row = self.rows[int(key)]
+            if id(row) in self.locked_rows:
+                continue
+            data = row.saved_data or row.data or row.case.with_name(row.case.name[:-7]+".dat.h5")
+            if data.is_file():
+                items.append((row, row.case, data))
+        if not items:
+            self.notice.set("请导入已算 Case 或读取结果清单。")
+            return
+        def work():
+            for row,case,data in items:
+                self.events.put((-1,"checked",(row,data,inspect_saved(case,data))))
+        self.notice.set(f"正在核验 {len(items)} 组文件，历史工况会校验文件哈希。")
+        threading.Thread(target=work, daemon=True).start()
+
     def resume_selection(self):
         selected = [self.rows[int(i)] for i in self.tree.selection()]
         if not selected:
@@ -833,7 +863,7 @@ class BatchWindow:
         replacements = {}
         for row,data,stamp in plan:
             clone = replace(row, post_only=False, data=data, iterations=steps, saved_data=None,
-                            saved_stamp=None, resume_stamp=stamp, overwrite_data=overwrite,
+                            saved_stamp=None, quality=None, resume_stamp=stamp, overwrite_data=overwrite,
                             state="draft" if self.running else "",
                             message=f"续算起点 {data.name}，新增 {steps} 步")
             clone.refresh_route(self.output_root)
@@ -1035,7 +1065,7 @@ class BatchWindow:
                 except (OSError, ValueError) as error:
                     messagebox.showwarning("无法覆盖", str(error), parent=window)
                     return
-            row.saved_data = row.saved_stamp = None
+            row.saved_data = row.saved_stamp = row.quality = None
             row.iterations = iterations
             row.report_beside = report_modes[report_mode.get()]
             row.post_only = mode.get() == "仅后处理"
@@ -1224,6 +1254,12 @@ class BatchWindow:
                 stem = "【覆盖】" + stem
             folder = row.saved_data.parent if row.saved_data else post_folder or row.route.folder
             shown_folder = str(folder) if folder else "待确认"
+            if row.quality and current_state not in {"失败","已停止"}:
+                label = row.quality["label"]
+                if row.saved_data or not self.running:
+                    current_state = label if not row.saved_data else "已存·" + label
+                if label in {"异常复核","配对待核","需观察"}:
+                    tags = ("problem",)
             self.tree.insert("", "end", iid=str(index), tags=tags, values=(
                 index + 1, row.case.name, row.route.model or "自动", row.route.pressure or "待核", "—" if row.post_only else row.iterations or self.default_iterations.get().strip(),
                 stem or "待确认", shown_folder, current_state,
@@ -1288,6 +1324,8 @@ class BatchWindow:
                 details += f"\n后处理  {result_directory(ready.case_out, ready.data_out)}"
         info = inspect_case(row.case)
         details += f"\n模型 {row.route.model or '自动'}  {row.route.pressure}  {info.warning}  PDF {row.pdf_table or info.reference or '—'}"
+        if row.quality:
+            details += "\n" + quality_summary(row.quality)
         self.details.set(details + (f"\n{row.message or message}" if row.message or message else ""))
 
     def confirm_overwrites(self, rows, active=()) -> bool:
@@ -1616,6 +1654,17 @@ class BatchWindow:
         try:
             while True:
                 index, status, message = self.events.get_nowait()
+                if status == "checked":
+                    row, data, result = message
+                    if id(row) not in self.locked_rows and data == (row.saved_data or row.data or row.case.with_name(row.case.name[:-7]+".dat.h5")):
+                        row.quality = result
+                        self.notice.set(row.case.name + " · " + quality_summary(result))
+                        self.render()
+                    continue
+                if status == "quality":
+                    self.ready[index].row.quality = message
+                    self.render()
+                    continue
                 if status=="native_wait":
                     try:
                         message.dialog(self.root)

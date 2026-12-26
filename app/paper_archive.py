@@ -29,10 +29,16 @@ def save(path, rows):
 
 def saved_step(d):
     t = d["settings/Data Variables"][0].decode(errors="ignore")
+    points = next((line for line in t.splitlines() if "(autosave/solution-points " in line), "")
+    steps = [int(x) for x in re.findall(r"\((\d+)\s+\(unsteady\?", points)]
     step = re.search(r"\(autosave/solution-points \(\((\d+) ", t)
     r = d.get("results/residuals/phase-1")
     ends = {int(g["iterations"][-1]) for g in r.values() if len(g["iterations"])} if r else set()
-    if step:
+    if len(steps) > 1:
+        # A resumed Data also lists imported solutions. Require independent agreement.
+        if len(ends) != 1 or steps[-1] not in ends:
+            raise ValueError("历史保存步与残差末步冲突")
+    elif step:
         ends.add(int(step[1]))
     if len(ends) != 1 or min(ends) <= 0:
         raise ValueError("保存步缺失或与残差末步冲突 " + str(ends))
@@ -76,8 +82,8 @@ def choose(case, explicit=None):
 
 def pair(case, data, c, d):
     ref = Path(d["settings/Case File"][0].decode().replace("\\", "/")).name
-    if ref.casefold() != case.name.casefold():
-        raise ValueError("Data 内部引用与 Case 不符 " + ref)
+    from case_info import verify_reference
+    verify_reference(case, data, ref)
     step = saved_step(d)
     prefix = data.name[:-7]
     archive = data.with_name(prefix + "-run")
