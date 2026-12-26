@@ -100,3 +100,41 @@ class UpgradeTests(unittest.TestCase):
             w.from_point(row)
         for cb in root.tk.splitlist(root.tk.call("after","info")):
             root.after_cancel(cb)
+
+    def test_smart_extensions_capped_without_reinitialization(self):
+        import solver_batch as sb
+        from test_data_only import FakeFluent
+        import run_policy as rp
+        from unittest.mock import patch
+        opts=rp.validate(dict(auto=True,extra=10,cap=65))
+        def watch(step):
+            return dict(step=step,label="需观察",flags=["CO 漂移"])
+        self.assertEqual(rp.extension(opts,watch(50),50,True),0)
+        self.assertEqual(rp.extension(opts,watch(49),50,False),0)
+        self.assertEqual(rp.extension(opts,dict(watch(50),label="异常复核"),50,False),0)
+        self.assertEqual(rp.extension(opts,dict(watch(50),reason="未知"),50,False),0)
+        stage=self.root/"stage"
+        stage.mkdir()
+        job=sb.BatchJob(self.case,None,50,self.root,"result","",policy=opts)
+        solver=FakeFluent(False)
+        with patch.object(quality,"screen",side_effect=lambda *a,**k:watch(solver.iteration)):
+            sb._run_one(solver,job,sb.CaseSetup(3,"double",False,None),stage,
+                        lambda *a:None,0,control=sb.IterationControl())
+        self.assertEqual(solver.iteration,65)
+        self.assertEqual(solver.calls.count(("initialize",None)),1)
+        meta=json.loads((self.root/"result-run"/"run.json").read_text(encoding="utf8"))
+        self.assertEqual(meta["iterations"],65)
+        self.assertEqual(meta["solver"]["additional_iterations"],15)
+
+    def test_failure_policy_and_resources(self):
+        from unittest.mock import patch, Mock
+        import run_policy as rp
+        opts=rp.validate(dict(isolate=True,retries=1))
+        self.assertTrue(rp.isolated(opts,"找不到 Case：abc"))
+        self.assertFalse(rp.isolated(opts,"MPI 1717"))
+        with patch.object(rp.time,"sleep"):
+            start=Mock(side_effect=[RuntimeError("license not available"),1])
+            self.assertEqual(rp.launch(start,opts,lambda *a:None),1)
+            with self.assertRaises(RuntimeError):
+                rp.launch(Mock(side_effect=RuntimeError("MPI 1717")),opts,lambda *a:None)
+        self.assertIn("GB",rp.resources(self.root))

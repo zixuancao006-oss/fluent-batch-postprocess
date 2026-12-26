@@ -112,10 +112,10 @@ def summary(q):
     return " · ".join(filter(None, [*parts, q.get("reason")]))
 
 
-def inspect_saved(case, data):
+def inspect_saved(case, data, **limits):
     from case_info import verify_pair
     try:
         verify_pair(case, data)
-        return screen(data.with_name(data.name[:-7]+"-run")/"monitors", case, data)
+        return screen(data.with_name(data.name[:-7]+"-run")/"monitors", case, data, **limits)
     except Exception as exc:
         return {"label":"配对待核", "flags":[], "reason":str(exc)}

@@ -275,6 +275,9 @@ def trends(app):
     w=tk.Toplevel(app.root)
     w.title("实时监控 · 在主窗口选取案例")
     w.geometry("860x500")
+    import run_policy
+    machine=ttk.Label(w,foreground="#087c73")
+    machine.pack(pady=6)
     text=ttk.Label(w,wraplength=800,padding=10)
     text.pack(fill="x")
     field=tk.StringVar(w,value="湿 CO / ppm")
@@ -285,6 +288,8 @@ def trends(app):
     canvas.pack(fill="both",expand=True,padx=14,pady=12)
     def refresh():
         i=app.selected_index()
+        folder=(app.rows[i].route.folder if i is not None else None) or app.output_root or Path.cwd()
+        machine.configure(text=run_policy.resources(folder))
         canvas.delete("all")
         if i is not None:
             r=app.rows[i]

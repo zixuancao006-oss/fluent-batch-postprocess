@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import run_policy
 import workbench
 import hashlib
 import json
@@ -209,6 +210,7 @@ class BatchWindow:
         self.fluent_path = None
         self.output_root = None
         self.preferences = preferences_dir() / "preferences.json"
+        self.policy = dict(run_policy.DEFAULTS)
         self.checkpoint_every = 0
         self.read_preferences()
         self.archive_config = config_path(Path(__file__).resolve().parent, self.preferences.parent)
@@ -223,7 +225,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v4.4.0 · 统一版")
+        root.title("Fluent 批处理与后处理 v4.5.0 · 统一版")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -252,6 +254,7 @@ class BatchWindow:
                 count = obj.get("max_sessions", 1)
                 if type(count) is int and count > 0:
                     self.max_sessions = count
+            self.policy = run_policy.validate(obj.get("policy",{}))
             self.checkpoint_every = max(0,int(obj.get("checkpoint_every",0)))
             visible = obj.get("show_fluent_gui")
             if type(visible) is bool:
@@ -265,6 +268,7 @@ class BatchWindow:
             self.preferences.parent.mkdir(parents=True,exist_ok=True)
             with NamedTemporaryFile("w",encoding="utf-8",dir=self.preferences.parent,delete=False) as handle:
                 json.dump({"fluent_path":str(self.fluent_path) if self.fluent_path else "",
+                           "policy":self.policy,
                            "checkpoint_every":self.checkpoint_every,
                            "output_root":str(self.output_root) if self.output_root else "",
                            "outputs":asdict(self.output_options),
@@ -483,6 +487,7 @@ class BatchWindow:
         ttk.Button(actions,text="归档目录…",command=self.archive_options).pack(side="left",padx=6)
         ttk.Button(actions, text="质量筛查", command=self.check_quality).pack(side="left")
         self.more = tk.Menu(actions, tearoff=False)
+        self.more.add_command(label="自动续算与容错…", command=lambda:run_policy.configure(self))
         self.more.add_command(label="选中需观察的案例", command=self.select_watch)
         ttk.Menubutton(actions, text="更多功能", menu=self.more).pack(side="left", padx=6)
         table = ttk.Frame(queue_card, style="Card.TFrame")
@@ -540,8 +545,12 @@ class BatchWindow:
         self.run_settings_button.configure(
             text=f"运行与保存…（{self.max_sessions} 例 × {self.default_processors} 核）")
 
+    @property
+    def independent(self):
+        return self.max_sessions > 1 or self.policy["isolate"]
+
     def selected_controls(self):
-        if not self.running or self.max_sessions == 1:
+        if not self.running or not self.independent:
             return self.iteration_control, self.native_window
         selected = self.tree.selection()
         if len(selected) == 1:
@@ -557,7 +566,7 @@ class BatchWindow:
 
     def update_iteration_buttons(self) -> None:
         control, window = self.selected_controls()
-        parallel = self.running and self.max_sessions > 1
+        parallel = self.running and self.independent
         self.native_window_button.state(["!disabled"] if window is not None else ["disabled"])
         active, state = control.status() if control else (False, "")
         enabled = active and state != "stop"
@@ -583,7 +592,7 @@ class BatchWindow:
             return
         control.stop()
         if control.status()[1] == "stop":
-            self.notice.set("已请求停止选中项并保存，其他案例继续，空位会自动补入下一项。" if self.max_sessions > 1
+            self.notice.set("已请求停止选中项并保存，其他案例继续，空位会自动补入下一项。" if self.independent
                             else "已请求停止：当前小段结束后保存，后续 Case 不会自动启动。")
         self.update_iteration_buttons()
 
@@ -812,7 +821,7 @@ class BatchWindow:
             return
         def work():
             for row,case,data in items:
-                self.events.put((-1,"checked",(row,data,inspect_saved(case,data))))
+                self.events.put((-1,"checked",(row,data,inspect_saved(case,data,**run_policy.limits(self.policy)))))
         self.notice.set(f"正在核验 {len(items)} 组文件，历史工况会校验文件哈希。")
         threading.Thread(target=work, daemon=True).start()
 
@@ -1194,6 +1203,8 @@ class BatchWindow:
                 signature.append("overwrite")
                 ready = ReadyRow(row, iterations, row.data.name[:-7], case_out, row.data, signature)
                 return ready, "待跑", "完整续算后覆盖原 Data，原 Case 保留。"
+            if self.policy["auto"]:
+                signature.extend(["auto",self.policy])
             stem = plan_stem(folder, row.route.stem, iterations,
                              completed=None if row.resume_stamp else lambda p: self.completion_log.matches(case_out, p, signature))
             data_out = folder / f"{stem}.dat.h5"
@@ -1361,7 +1372,7 @@ class BatchWindow:
             "中途停止的部分结果会另存。确认覆盖吗？", parent=self.root, icon="warning", default="no")
 
     def append_to_active_batch(self) -> None:
-        if self.max_sessions > 1 and self.parallel_errors:
+        if self.independent and self.parallel_errors:
             self.notice.set("已有案例失败，请等当前案例结束后再开始新一轮。")
             return
         # The serial worker holds a fixed list. Parallel workers only own their assigned row.
@@ -1391,7 +1402,7 @@ class BatchWindow:
             self.locked_rows.add(id(item.row))
             item.row.state = "queued"
             item.row.message = f"已排队，沿用本轮每例 {self.processors} 核。"
-        if self.max_sessions > 1:
+        if self.independent:
             self.ready.extend(new)
             self.fill_sessions()
         else:
@@ -1446,7 +1457,7 @@ class BatchWindow:
         self.running = True
         self.notice.set(f"正在准备 Fluent，待处理 {len(ready_rows)} 个算例。")
         self.render()
-        if self.max_sessions == 1:
+        if not self.independent:
             threading.Thread(target=self.run_worker, args=(ready_rows,), name="fluent-batch").start()
         else:
             self.parallel_errors.clear()
@@ -1469,7 +1480,8 @@ class BatchWindow:
         if solve:
             ttk.Checkbutton(frame,variable=show_gui,command=lambda:msw.set(False) if not show_gui.get() else None,text="本轮使用 Fluent 原生窗口（等待主窗口显示，不自动切换至后台）").pack(anchor="w")
             ttk.Checkbutton(frame,variable=msw,command=lambda:show_gui.set(True) if msw.get() else None,text="使用 MSW 软件绘图（远程桌面兼容，仍显示原生窗口）").pack(anchor="w",pady=(3,8))
-        preview = tk.Text(frame, wrap="word", height=10, font=(FONT, 10), foreground=INK, padx=10, pady=8)
+        ttk.Label(frame, text=run_policy.describe(self.policy),foreground=ACCENT).pack(anchor="w")
+        preview = tk.Text(frame, wrap="word", height=9, font=(FONT, 10), foreground=INK, padx=10, pady=8)
         preview.pack(fill="both", expand=True)
         for number, item in enumerate(rows, start=1):
             if item.post_only:
@@ -1532,7 +1544,7 @@ class BatchWindow:
                             "", post_only=True, pdf_table=row.pdf_table, slot=slot)
         return BatchJob(row.case, row.data, item.iterations, item.data_out.parent, item.stem,
                         row.model, pdf_table=row.pdf_table, outputs=self.report_options(row), slot=slot,
-                        checkpoint_every=self.checkpoint_every,
+                        checkpoint_every=self.checkpoint_every, policy=dict(self.policy),
                         overwrite_stamp=row.resume_stamp if row.overwrite_data else None)
 
     def verify_native(self, cortex_pid, host_pid, report):
@@ -1586,7 +1598,7 @@ class BatchWindow:
     def case_exited(self, item, result):
         self.active_cases.pop(id(item.row))
         item.control = item.window = None
-        if result == "error":
+        if result == "error" and not run_policy.isolated(self.policy,item.row.message):
             self.parallel_errors.append(f"{item.row.case.name}：{item.row.message}")
         self.fill_sessions()
         if self.active_cases:
@@ -1596,7 +1608,8 @@ class BatchWindow:
         if self.parallel_errors:
             self.events.put((-1, "batch_error", "\n".join(self.parallel_errors)))
         else:
-            self.events.put((-1, "batch_done", "并行批次已结束，请查看各行状态与保存路径。"))
+            failed = sum(x.row.state=="error" for x in self.ready)
+            self.events.put((-1, "batch_done", f"独立会话批次结束，失败 {failed} 项，请查看各行状态与保存路径。"))
 
     def run_worker(self, rows: list[ReadyRow]) -> None:
         artifacts = set()
@@ -1704,7 +1717,7 @@ class BatchWindow:
                         if item.row.state == "running":
                             position = next(i for i, row in enumerate(self.rows) if row is item.row)
                             self.tree.set(str(position), "state", self.progress_text(message))
-                            if self.max_sessions == 1 or self.selected_index() == position:
+                            if not self.independent or self.selected_index() == position:
                                 self.notice.set(f"{item.row.case.name} · {message}")
                             self.update_iteration_buttons()
                             continue
@@ -1743,7 +1756,7 @@ class BatchWindow:
                     self.next_wave = []
                     self.locked_rows.clear()
                     self.running = False
-                if index >= 0 and self.max_sessions > 1:
+                if index >= 0 and self.independent:
                     message = f"{self.ready[index].row.case.name} · {message}"
                 self.notice.set(message)
                 self.render()

@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 from shutil import rmtree
 from dataclasses import dataclass, replace
 import json
+import run_policy
 from math import isclose
 import os
 from pathlib import Path
@@ -56,6 +57,7 @@ class BatchJob:
     slot: QueueSlot | None = None
     overwrite_stamp: list | None = None
     checkpoint_every: int = 0
+    policy: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -155,7 +157,7 @@ def _controlled_iterations(solver, requested: int, control: IterationControl, re
                                    "为避免发布未经确认的结果，队列已停止。")
             actual = verified
             if observe:
-                observe(actual, base)
+                requested += observe(actual, base) or 0
             report(index, "progress", f"已完成 {actual} / {requested} 步{suffix}")
         return actual
     finally:
@@ -499,6 +501,7 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
     if solver_mode != "steady":
         raise RuntimeError(f"读入的求解器并非稳态：{solver_mode}")
 
+    goal = job.iterations
     with ExitStack() as changes:
         _prepare_fixed_iterations(solver, changes, stage)
         monitors, monitor_warnings = prepare_report_files(settings, stage, job.outputs)
@@ -532,14 +535,19 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
                 started = monotonic()
                 points = []
                 def observe(count, base):
-                    if job.checkpoint_every and count < job.iterations and count % job.checkpoint_every == 0:
-                        cp = _checkpoint(job, settings, stage, count, base, points)
+                    nonlocal goal
+                    if job.checkpoint_every and count < goal and count % job.checkpoint_every == 0:
+                        cp = _checkpoint(replace(job, iterations=goal), settings, stage, count, base, points)
                         report(index, "checkpoint", json.dumps(cp))
-                    if count % 50 and count != job.iterations:
+                    if count % 50 and count != goal:
                         return
-                    result = screen(stage)
+                    result = screen(stage, **run_policy.limits(job.policy))
+                    extra = run_policy.extension(job.policy, result, base+count, overwrite) if count==goal else 0
+                    if extra:
+                        goal += extra
+                        report(index, "running", f"监测窗仍有波动，自动追加 {extra} 步，目标累计 {base+goal} 步。")
                     rate = count / max(.001,monotonic()-started)
-                    result["speed"] = f"累计 {base+count} 步 · {rate:.2f} 步/秒 · 预计剩余 {(job.iterations-count)/rate/60:.1f} 分钟"
+                    result["speed"] = f"累计 {base+count} 步 · {rate:.2f} 步/秒 · 预计剩余 {(goal-count)/rate/60:.1f} 分钟"
                     try:
                         columns, rows = residual_rows(transcript)
                         result["residual"] = {"残差 "+name:[(r[0],r[i]) for r in rows[-1000:]]
@@ -548,6 +556,7 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
                         pass
                     result.update(start=base, current=base+count)
                     report(index, "quality", json.dumps(result))
+                    return extra
                 actual = _controlled_iterations(solver, job.iterations, control, report, index,
                                                 read_iteration=_iteration_reader(solver), suffix=suffix, observe=observe)
         finally:
@@ -557,10 +566,10 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
             if actual != job.iterations:
                 raise RuntimeError(f"实际推进 {actual} 步，计划 {job.iterations} 步。")
 
-    partial = actual < job.iterations
+    partial = actual < goal
     if partial and actual == 0:
         raise _StoppedRun(None)
-    requested = job.iterations
+    requested = goal
     if partial:
         token = stage.name.rsplit("-", 1)[-1]
         job = replace(job, stem=f"{job.stem}-stopped{actual}-{token}", overwrite_stamp=None)
@@ -582,7 +591,8 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
             input_data=initial_data, pdf=setup.pdf, iteration_count=actual,
             staged_data=staged_data if overwrite else None,
             solver_info={"release":release,"dimension":setup.dimension,"precision":setup.precision,"mesh":"fixed",
-                         "requested_iterations": requested, "overwrote_data": overwrite,
+                         "requested_iterations": job.iterations, "additional_iterations": requested-job.iterations,
+                         "overwrote_data": overwrite,
                          "termination": "user_stopped" if partial else "completed"})
         if overwrite:
             _replace_result(job, staged_data, archive, initial_data, previous_run)
@@ -591,7 +601,9 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
             raise
         warnings.append(f"Data 已写出，但附加输出未完整归档：{exc}；临时目录：{stage}")
     if partial:
-        raise _StoppedRun(target, actual, warnings)
+        stopped = _StoppedRun(target, actual, warnings)
+        stopped.requested = requested
+        raise stopped
     return warnings
 
 
@@ -675,7 +687,7 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                         previous = None
                         session.close()
                         report(-1, "info", f"启动独立 Fluent {install.release or '（自选路径）'}（{setup.dimension}D / {setup.precision}，{processors} 核，{launch_ui}）")
-                        solver = pyfluent.launch_fluent(
+                        solver = run_policy.launch(pyfluent.launch_fluent, job.policy, report,
                             fluent_path=install.executable,
                             mode="solver",
                             dimension=setup.dimension,
@@ -710,7 +722,7 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                         case_out, data_out = job.case, _result_paths(job)[0]
                         if control is not None:
                             from quality import screen
-                            report(index, "quality", json.dumps(screen(stage, job.case, data_out)))
+                            report(index, "quality", json.dumps(screen(stage, job.case, data_out, **run_policy.limits(job.policy))))
                         report(index, "saved", str(data_out))
                         if issues:
                             report(index, "artifact_warning", "；".join(issues))
@@ -718,13 +730,14 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                     if stopped.data is None:
                         report(index, "stopped", "尚未完成迭代，没有保存新的 Data。")
                     else:
-                        message = f"已停止并保存 {stopped.actual} / {job.iterations} 步：{stopped.data}"
+                        requested = getattr(stopped, "requested", job.iterations)
+                        message = f"已停止并保存 {stopped.actual} / {requested} 步：{stopped.data}"
                         if stopped.warnings:
                             message += "；" + "；".join(stopped.warnings)
                         if control is not None:
                             report(index, "checkpoint", json.dumps(dict(path=str(stopped.data),
                                 stamp=[file_stamp(job.case),file_stamp(stopped.data)],
-                                left=job.iterations-stopped.actual)))
+                                left=requested-stopped.actual)))
                         report(index, "partial_saved", message)
                     if stage is not None:
                         try:
