@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import sys
@@ -14,7 +15,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"app"))
 from portable import find_fluent
 import solver_batch as sb
-from run_outputs import RunOutputs, read_run_manifest, verify_data, place_no_replace, _make_video
+from run_outputs import RunOutputs, file_stamp, read_run_manifest, verify_data, place_no_replace, _make_video
 from server_batch import _write_discovery, _load_outputs, _load_job
 from postprocess_batch import result_directory, process_saved_case, PostOptions
 from postprocess_extra import outlet_monitor_series
@@ -420,6 +421,184 @@ class BatchTests(unittest.TestCase):
         for rp in ({"adapt/dynamic?":True},{"monitor/commands":[["x",1,"Iteration","/file/write-case elsewhere"]]}):
             with patch.object(case_file,"CaseFile",return_value=NS(rp_vars=lambda:rp)),self.assertRaises(ValueError):
                 sb._case_setup(sb.BatchJob(self.case,None,2,self.directory,"verify",""))
+
+
+class OverwriteTests(unittest.TestCase):
+    def setUp(self):
+        import h5py
+
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name).resolve()
+        self.case = self.root / "original.cas.h5"
+        self.case.write_bytes(b"synthetic case")
+        self.setup = sb.CaseSetup(3, "double", False, None)
+        self.stage = self.root / "stage"
+        self.stage.mkdir()
+        first = sb.BatchJob(self.case, None, 2, self.root, "saved", "",
+                            outputs=RunOutputs(reports_beside_case=False))
+        self.data, self.archive = sb._result_paths(first)
+        # Two valid solutions can have identical byte counts.
+        seed = FakeFluent(False)
+
+        def write_seed(file_name):
+            seed.write_data(file_name)
+            with h5py.File(file_name, "r+") as f:
+                f["results/co"][0] = 0.5
+
+        seed.settings.file.write_data = write_seed
+        with tempfile.TemporaryDirectory(dir=self.root) as stage:
+            sb._run_one(seed, first, self.setup, Path(stage), lambda *a: None, 0)
+        self.original = self.data.read_bytes()
+        self.manifest = self.archive / "run.json"
+        self.report = self.archive / "monitors" / "report-001.out"
+        self.old_manifest = self.manifest.read_bytes()
+        self.old_report = self.report.read_bytes()
+        self.job = replace(first, data=self.data, iterations=8,
+                           overwrite_stamp=[file_stamp(self.case), file_stamp(self.data)])
+        self.solver = FakeFluent(False)
+
+    def solve(self, report=lambda *a: None, control=None):
+        sb._run_one(self.solver, self.job, self.setup, self.stage, report, 0, control=control)
+
+    def assert_preserved(self, expected=None):
+        self.assertEqual(self.data.read_bytes(), self.original if expected is None else expected)
+        self.assertEqual(self.manifest.read_bytes(), self.old_manifest)
+        self.assertEqual(self.report.read_bytes(), self.old_report)
+
+    def test_overwrite_resumes_selected_data_and_replaces_active_manifest(self):
+        import ansys.fluent.core as pyfluent
+        install = NS(executable=Path("fluent.exe"), source="mock", release="242")
+        saved = []
+        with patch.object(sb, "_case_setup", return_value=self.setup), \
+             patch.object(sb, "find_fluent", return_value=install), \
+             patch.object(pyfluent, "launch_fluent", return_value=self.solver):
+            stopped = sb.run_batch([self.job], lambda *a: None,
+                                   after_save=lambda i, s, case, data, tr: saved.append((case, data)))
+        self.assertFalse(stopped)
+        self.assertEqual(saved, [(self.case, self.data)])
+        self.assertIn(("read_data", {"file_name": self.data.as_posix()}), self.solver.calls)
+        self.assertNotIn(("initialize", None), self.solver.calls)
+        self.assertIn(("iterate", 8), self.solver.calls)
+        self.assertEqual(self.case.read_bytes(), b"synthetic case")
+        verify_data(self.data)
+        self.assertNotEqual(self.data.read_bytes(), self.original)
+        self.assertEqual(read_run_manifest(self.manifest), (self.case, self.data))
+        meta = json.loads(self.manifest.read_bytes())
+        self.assertEqual(meta["iterations"], 8)
+        self.assertEqual(meta["start_data"]["name"], self.data.name)
+        self.assertNotEqual(meta["start_data"]["sha256"], meta["data"]["sha256"])
+        self.assertTrue(meta["solver"]["overwrote_data"])
+        self.assertNotEqual(self.report.read_bytes(), self.old_report)
+        old, = [p for p in self.root.rglob(self.report.name) if p.read_bytes() == self.old_report]
+        self.assertFalse((old.parent.parent / "run.json").exists())
+        with self.assertRaises(ValueError):
+            read_run_manifest(old.parent.parent / "run.previous.json")
+        self.assertEqual((old.parent.parent / "run.previous.json").read_bytes(), self.old_manifest)
+
+    def test_overwrite_external_data_creates_first_archive_and_allows_next_resume(self):
+        data = self.root / "imported.01.DAT.H5"
+        data.write_bytes(self.original)
+        self.job = replace(self.job, data=data, stem="imported.01",
+                           overwrite_stamp=[file_stamp(self.case), file_stamp(data)])
+        sb._check_inputs([self.job])
+        self.solve()
+        manifest = self.root / "imported.01-run" / "run.json"
+        self.assertEqual(read_run_manifest(manifest), (self.case, data))
+        self.assertNotEqual(data.read_bytes(), self.original)
+        sb._check_inputs([replace(self.job, overwrite_stamp=[file_stamp(self.case), file_stamp(data)])])
+        self.assert_preserved()
+
+    def test_overwrite_requires_selected_hdf5_target_and_unchanged_pair(self):
+        sb._check_inputs([self.job])
+        legacy = self.root / "saved.dat"
+        legacy.write_bytes(b"legacy")
+        for changes in (dict(stem="different"), dict(folder=self.stage), dict(data=None), dict(post_only=True),
+                        dict(data=legacy, overwrite_stamp=[file_stamp(self.case), file_stamp(legacy)])):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                sb._check_inputs([replace(self.job, **changes)])
+        for path in (self.case, self.data):
+            with self.subTest(stale=path):
+                stamp = path.stat().st_mtime_ns
+                os.utime(path, ns=(stamp, stamp + 2_000_000_000))
+                with self.assertRaises(ValueError):
+                    sb._check_inputs([self.job])
+                os.utime(path, ns=(stamp, stamp))
+
+    def test_overwrite_excludes_concurrent_readers_and_writers_in_either_order(self):
+        reader = replace(self.job, stem="new", overwrite_stamp=None)
+        for other in (reader, replace(reader, post_only=True), self.job):
+            for jobs in ([self.job, other], [other, self.job]):
+                with self.subTest(jobs=jobs), self.assertRaises((ValueError, FileExistsError)):
+                    sb._check_inputs(jobs)
+        self.assert_preserved()
+
+    def test_overwrite_detects_external_change_even_when_size_and_time_match(self):
+        changed = self.original[:-1] + bytes([self.original[-1] ^ 1])
+        stamp = self.data.stat().st_mtime_ns
+
+        def write_data(file_name):
+            self.solver.write_data(file_name)
+            self.data.write_bytes(changed)
+            os.utime(self.data, ns=(stamp, stamp))
+
+        self.solver.settings.file.write_data = write_data
+        with self.assertRaises(RuntimeError):
+            self.solve()
+        self.assert_preserved(changed)
+
+    def test_overwrite_detects_changed_manifest_during_write(self):
+        def write_data(file_name):
+            self.solver.write_data(file_name)
+            self.manifest.write_bytes(self.old_manifest + b"\n")
+
+        self.solver.settings.file.write_data = write_data
+        with self.assertRaises(RuntimeError):
+            self.solve()
+        self.assertEqual(self.data.read_bytes(), self.original)
+        self.assertEqual(self.manifest.read_bytes(), self.old_manifest + b"\n")
+
+    def test_overwrite_rejects_incomplete_solver_output(self):
+        self.solver.settings.file.write_data = lambda file_name: Path(file_name).write_bytes(b"incomplete")
+        with self.assertRaises(RuntimeError):
+            self.solve()
+        self.assert_preserved()
+
+    def test_overwrite_rolls_back_if_manifest_write_fails(self):
+        with patch("run_outputs.json.dump", side_effect=OSError("disk full")) as write:
+            with self.assertRaises((OSError, RuntimeError)):
+                self.solve()
+        write.assert_called()
+        self.assert_preserved()
+
+    def test_overwrite_rolls_back_if_data_is_locked(self):
+        real_replace = os.replace
+
+        def locked(src, dst):
+            if Path(dst) == self.data:
+                raise PermissionError("locked by another application")
+            return real_replace(src, dst)
+
+        with patch("os.replace", side_effect=locked) as commit:
+            with self.assertRaises((OSError, RuntimeError)):
+                self.solve()
+        self.assertTrue(any(Path(call.args[1]) == self.data for call in commit.call_args_list))
+        self.assert_preserved()
+
+    def test_overwrite_stop_saves_partial_result_separately(self):
+        control = sb.IterationControl()
+
+        def interrupt(index, state, message):
+            if state == "progress":
+                control.stop()
+
+        with self.assertRaises(sb._StoppedRun) as caught:
+            self.solve(interrupt, control)
+        self.assertEqual(caught.exception.actual, 5)
+        partial, = self.root.glob("saved-stopped5*.dat.h5")
+        self.assertEqual(caught.exception.data, partial)
+        verify_data(partial)
+        self.assert_preserved()
 
 
 if __name__=="__main__":

@@ -78,7 +78,7 @@ class LiveQueueTests(unittest.TestCase):
             self.app.handle_events()
             self.app.tree.selection_set("0","1")
             self.app.render()
-            with patch.object(gui.simpledialog,"askinteger",return_value=700):
+            with patch.object(gui, "ask_resume", return_value=(700, False)):
                 self.app.resume_selection()
             self.app.start_batch()
             self.assertEqual(self.app.ready,old)
@@ -97,8 +97,134 @@ class LiveQueueTests(unittest.TestCase):
                 self.app.run_worker(self.app.ready)
                 jobs=run.call_args.args[0]
                 self.assertEqual([job.data for job in jobs],[i.data_out for i in old[:2]])
+                self.assertTrue(all(job.overwrite_stamp is None for job in jobs))
             for k in [0,1]:
                 self.assertEqual(old[k].data_out.read_bytes(),b"saved")
+
+    def test_imported_case_resumes_as_new_data_by_default(self):
+        case = self.case("input")
+        data = self.work / "input.dat.h5"
+        data.write_bytes(b"saved")
+        self.app.add_to_queue([case], post_only=True)
+        with patch.object(gui, "ask_resume", return_value=None):
+            self.app.resume_selection()
+        self.assertTrue(self.app.rows[0].post_only)
+        self.app.add_resumes(self.app.resume_sources(self.app.rows), 350)
+        row, = self.app.rows
+        item, _, _ = self.app.inspect_row(row)
+        self.assertFalse(row.post_only)
+        self.assertFalse(row.overwrite_data)
+        self.assertEqual(row.data, data)
+        self.assertEqual(item.data_out, self.work / "input-iter350.dat.h5")
+        self.assertIsNone(self.app.make_job(item).overwrite_stamp)
+
+    def test_resume_dialog_and_repeated_overwrite(self):
+        case = self.case("paired")
+        data = self.work / "paired.dat.h5"
+        data.write_bytes(b"before")
+        self.app.add_to_queue([case], post_only=False)
+        defaults = []
+
+        def accept():
+            dialog, = [w for w in self.root.winfo_children() if isinstance(w, gui.simpledialog.Dialog)]
+            defaults.append(dialog.overwrite.get())
+            dialog.steps.insert(0, "125")
+            dialog.overwrite.set(True)
+            dialog.ok()
+
+        for result in (b"first saved", b"second saved"):
+            self.root.after(50, accept)
+            self.app.resume_selection()
+            row, = self.app.rows
+            item, _, _ = self.app.inspect_row(row)
+            self.assertEqual(item.iterations, 125)
+            self.assertEqual(item.data_out, data)
+            self.assertEqual(self.app.make_job(item).overwrite_stamp[1], gui.file_stamp(data))
+            self.app.ready = [item]
+            data.write_bytes(result)
+            self.app.events.put((0, "saved", str(data)))
+            self.app.handle_events()
+            self.assertFalse(row.overwrite_data)
+            self.assertEqual(self.app.inspect_row(row)[0].data_out, data)
+        self.assertEqual(defaults, [False, False])
+
+    def test_manifest_overwrite_uses_exact_data_and_requires_confirmation(self):
+        case = self.case("input")
+        data = self.work / "archive" / "input-iter900.dat.h5"
+        data.parent.mkdir()
+        data.write_bytes(b"saved")
+        self.app.output_root = self.work / "central"
+        with patch.object(gui.filedialog, "askopenfilename", return_value="run.json"), \
+                patch.object(gui, "read_run_manifest", return_value=(case, data, None)):
+            self.app.choose_manifest()
+        with patch.object(gui, "ask_resume", return_value=(250, True)), \
+                patch.object(gui.messagebox, "showwarning", side_effect=AssertionError):
+            self.app.resume_selection()
+        row, = self.app.rows
+        item, _, _ = self.app.inspect_row(row)
+        self.assertTrue(row.overwrite_data)
+        self.assertEqual(item.data_out, data)
+        job = self.app.make_job(item, parallel=True)
+        self.assertEqual(job.data, data)
+        self.assertEqual(job.overwrite_stamp, [gui.file_stamp(case), gui.file_stamp(data)])
+        with patch.object(self.app, "confirm_run", return_value=True), \
+                patch.object(gui.messagebox, "askyesno", side_effect=[False, True]) as confirm, \
+                patch.object(gui.threading, "Thread") as thread:
+            self.app.start_batch()
+            thread.assert_not_called()
+            self.assertFalse(self.app.running)
+            self.app.start_batch()
+            self.assertEqual(confirm.call_count, 2)
+            self.assertEqual(self.app.ready[0].data_out, data)
+            thread.assert_called_once()
+        self.assertEqual(data.read_bytes(), b"saved")
+        data.write_bytes(b"changed before worker started")
+        with self.assertRaises(ValueError):
+            self.app.make_job(self.app.ready[0])
+
+    def test_append_overwrite_only_after_source_is_idle_and_confirmed(self):
+        self.app.add_to_queue([self.case("done"), self.case("other")], post_only=False)
+        with patch.object(self.app, "confirm_run", return_value=True), patch.object(gui.threading, "Thread"):
+            self.app.start_batch()
+        first, other = self.app.ready
+        first.data_out.write_bytes(b"saved")
+        self.app.events.put((0, "saved", "done"))
+        self.app.events.put((0, "post_running", "reading data"))
+        self.app.handle_events()
+        with self.assertRaises(ValueError):
+            self.app.add_resumes(self.app.resume_sources([first.row]), 300, overwrite=True)
+        self.app.events.put((0, "post_saved", "done"))
+        self.app.events.put((1, "running", "busy"))
+        self.app.handle_events()
+        self.app.add_resumes(self.app.resume_sources([first.row]), 300, overwrite=True)
+        self.assertEqual(len(self.app.rows), 2)
+        with patch.object(gui.messagebox, "askyesno", side_effect=[False, True]) as confirm, \
+                patch.object(gui.messagebox, "showwarning", side_effect=AssertionError):
+            self.app.start_batch()
+            self.assertEqual(self.app.next_wave, [])
+            self.app.start_batch()
+            self.assertEqual(confirm.call_count, 2)
+        added, = self.app.next_wave
+        self.assertEqual(added.data_out, first.data_out)
+        self.assertIs(added.row, self.app.rows[0])
+        self.assertEqual(other.row.state, "running")
+
+    def test_append_rejects_overwrite_when_another_case_reads_data(self):
+        source = self.case("source")
+        data = self.work / "source.dat.h5"
+        data.write_bytes(b"saved")
+        self.app.add_to_queue([self.case("reader")], post_only=False)
+        self.app.rows[0].data = data
+        with patch.object(self.app, "confirm_run", return_value=True), patch.object(gui.threading, "Thread"):
+            self.app.start_batch()
+        self.app.add_to_queue([source], post_only=True)
+        self.app.add_resumes(self.app.resume_sources(self.app.rows[1:]), 300, overwrite=True)
+        with patch.object(gui.messagebox, "askyesno") as confirm, \
+                patch.object(gui.messagebox, "showwarning") as warning:
+            self.app.start_batch()
+            warning.assert_called_once()
+            confirm.assert_not_called()
+        self.assertEqual(self.app.next_wave, [])
 
     def test_continuation_fails_closed_if_input_changes(self):
         item=self.running_with(self.case("case"))

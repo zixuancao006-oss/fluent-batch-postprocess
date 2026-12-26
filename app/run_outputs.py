@@ -39,6 +39,11 @@ class RunOutputs:
             raise ValueError("fps 必须是 1–60 的整数。")
 
 
+def file_stamp(path: Path) -> list[str | int]:
+    stat = path.stat()
+    return [os.path.normcase(str(path.resolve())), stat.st_size, stat.st_mtime_ns]
+
+
 def fingerprint(path: Path, *, hash_file=False) -> dict:
     stat = path.stat()
     result = {"name": path.name, "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
@@ -260,9 +265,11 @@ def _report_label(value: str) -> str:
 
 
 def publish_run(job, target: Path, stage: Path, report_map, sequence_map, warnings,
-                *, input_case: dict, input_data, pdf: Path | None, iteration_count: int, solver_info: dict | None = None) -> Path:
-    """Publish optional small outputs under a unique run directory after Data."""
-    out = target.with_name(job.stem + "-run")
+                *, input_case: dict, input_data, pdf: Path | None, iteration_count: int,
+                solver_info: dict | None = None, staged_data: Path | None = None) -> Path:
+    """For replacement, prepare the new archive before committing the Data."""
+    final = target.with_name(job.stem + "-run")
+    out = stage / final.name if staged_data is not None else final
     out.mkdir()  # Never overwrite a previous manifest or monitor folder.
     files, selected_reports = [], []
     if job.outputs.monitors:
@@ -285,7 +292,7 @@ def publish_run(job, target: Path, stage: Path, report_map, sequence_map, warnin
                         except OSError:
                             warnings.append(f"无法把 {item['name']} 保存到 Case 同级，已改存本次归档。")
                         else:
-                            plot["case_side_files"].append(rel(dest, out) or str(dest.resolve()))
+                            plot["case_side_files"].append(rel(dest, final) or str(dest.resolve()))
                     (out/"monitors").mkdir(exist_ok=True)
                     dest = out/"monitors"/p.name
                     copy2(p, dest)
@@ -317,9 +324,10 @@ def publish_run(job, target: Path, stage: Path, report_map, sequence_map, warnin
         files.append("solve.trn")
     manifest = dict(schema="fluent-batch-data-only-v1",
                     written_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    case={"absolute_path":str(job.case.resolve()),"relative_path":rel(job.case,out),**input_case},
-                    start_data=input_data, data={"relative_path":rel(target,out),**fingerprint(target)},
-                    pdf_table=({"relative_path":rel(pdf,out),**fingerprint(pdf,hash_file=True)} if pdf else None),
+                    case={"absolute_path":str(job.case.resolve()),"relative_path":rel(job.case,final),**input_case},
+                    start_data=input_data, data={"relative_path":rel(target,final),
+                                                 **fingerprint(staged_data or target, hash_file=staged_data is not None)},
+                    pdf_table=({"relative_path":rel(pdf,final),**fingerprint(pdf,hash_file=True)} if pdf else None),
                     iterations=iteration_count, solver=solver_info or {}, options=asdict(job.outputs), monitor_reports=selected_reports,
                     animations=animations, output_files=files, warnings=warnings)
     with (out/"run.json").open("x",encoding="utf-8") as fh:
@@ -338,6 +346,8 @@ class MissingRunInput(FileNotFoundError):
 def read_run_manifest(path: Path, *, include_pdf=False, case_override=None):
     """Reopen a finished run using its original Case, even after moving its folder."""
     path = Path(path)
+    if path.name.lower() == "run.previous.json":
+        raise ValueError("这是覆盖前的历史记录，原 Data 已替换。请打开当前结果目录下的 run.json。")
     if path.stat().st_size > 4 * 1024 * 1024:
         raise ValueError("不是有效的 Fluent run.json。")
     d = json.loads(path.read_text(encoding="utf-8"))

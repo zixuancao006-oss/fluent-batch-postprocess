@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 from shutil import rmtree
 from dataclasses import dataclass, replace
+import json
 from math import isclose
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from time import sleep
 from typing import Callable
 
 from portable import available_cpus, find_fluent
-from run_outputs import (RunOutputs, fingerprint, place_no_replace, prepare_animations,
+from run_outputs import (RunOutputs, file_stamp, fingerprint, place_no_replace, prepare_animations,
                          prepare_report_files, publish_run, verify_data)
 
 
@@ -53,6 +54,7 @@ class BatchJob:
     pdf_table: Path | None = None
     outputs: RunOutputs = RunOutputs()
     slot: QueueSlot | None = None
+    overwrite_stamp: list | None = None
 
 
 @dataclass(frozen=True)
@@ -250,14 +252,74 @@ def plan_stem(folder: Path, base: str, iterations: int, *, completed=None) -> st
 
 
 def _result_paths(job: BatchJob) -> tuple[Path, Path]:
-    """New output Data and its companion run folder; never an output Case."""
-    return job.folder / f"{job.stem}.dat.h5", job.folder / f"{job.stem}-run"
+    target = job.folder / f"{job.stem}.dat.h5"
+    if job.overwrite_stamp is not None:
+        if (job.post_only or not job.data or not job.data.name.lower().endswith(".dat.h5")
+                or job.data.name[:-7] != job.stem or job.data.parent != job.folder):
+            raise ValueError("覆盖仅限续算时选定的原始 .dat.h5 文件。")
+        target = job.data
+    return target, job.folder / f"{job.stem}-run"
+
+
+def _check_overwrite(job: BatchJob):
+    """Check the exact input pair and identify any archive we are allowed to retire."""
+    target, archive = _result_paths(job)
+    if target.is_symlink() or not target.is_file() or target.stat().st_nlink != 1:
+        raise ValueError(f"无法覆盖链接或非普通文件：{target}")
+    if [file_stamp(job.case), file_stamp(target)] != job.overwrite_stamp:
+        raise ValueError(f"续算起始文件已变化，未覆盖：{target}")
+    manifest = archive / "run.json"
+    if not archive.exists() and not archive.is_symlink():
+        return None
+    if (archive.is_symlink() or getattr(archive, "is_junction", lambda: False)()
+            or not manifest.is_file() or manifest.is_symlink() or manifest.stat().st_size > 4 * 1024 * 1024
+            or (archive / "run.previous.json").exists()):
+        raise FileExistsError(f"无法安全替换原归档，请另存新 Data：{archive}")
+    record = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    if (not isinstance(record, dict) or record.get("schema") != "fluent-batch-data-only-v1"
+            or not isinstance(record.get("data"), dict)
+            or record["data"].get("name") != target.name
+            or (archive / (record["data"].get("relative_path") or "")).resolve() != target.resolve()):
+        raise ValueError(f"归档与原 Data 不匹配，请另存新 Data：{archive}")
+    return file_stamp(manifest)
+
+
+def _replace_result(job, staged_data, staged_run, original_data, previous_run):
+    """Commit Data last. Failed swaps restore the original canonical archive."""
+    target, archive = _result_paths(job)
+    if (fingerprint(target, hash_file=True) != original_data
+            or _check_overwrite(job) != previous_run):
+        raise RuntimeError(f"计算期间起始 Data 或归档已变化，未覆盖：{target}")
+    backup = archive.with_name(f"{job.stem}-before-{staged_data.parent.name.rsplit('-', 1)[-1]}-run")
+    moved_old = retired = moved_new = False
+    try:
+        if previous_run is not None:
+            if backup.exists() or backup.is_symlink():
+                raise FileExistsError(f"旧归档保留目录已存在：{backup}")
+            archive.rename(backup)
+            moved_old = True
+            (backup / "run.json").rename(backup / "run.previous.json")
+            retired = True
+        staged_run.rename(archive)
+        moved_new = True
+        if [file_stamp(job.case), file_stamp(target)] != job.overwrite_stamp:
+            raise RuntimeError("替换前起始文件已变化，已取消覆盖。")
+        os.replace(staged_data, target)
+    except BaseException:
+        if moved_new:
+            archive.rename(staged_run)
+        if retired:
+            (backup / "run.previous.json").rename(backup / "run.json")
+        if moved_old:
+            backup.rename(archive)
+        raise
 
 
 def _check_inputs(jobs: list[BatchJob]) -> None:
     if not jobs:
         raise ValueError("队列中没有算例。")
     seen = set()
+    readers = set()
     for job in jobs:
         if job.slot and job.slot.status() == "removed":
             continue
@@ -267,6 +329,10 @@ def _check_inputs(jobs: list[BatchJob]) -> None:
             raise FileNotFoundError(f"找不到指定的 Fluent PDF 表：{job.pdf_table}")
         if job.data is not None and not job.data.is_file():
             raise FileNotFoundError(f"找不到续算 Data：{job.data}")
+        if job.overwrite_stamp is not None:
+            _check_overwrite(job)
+        elif job.data is not None:
+            readers.add(job.data.resolve())
         if job.post_only:
             if job.data is None:
                 raise ValueError(f"仅后处理需要配套 Data：{job.case}")
@@ -278,10 +344,12 @@ def _check_inputs(jobs: list[BatchJob]) -> None:
                 or re.fullmatch(r"(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", job.stem, re.I)):
             raise ValueError(f"结果名不能包含目录：{job.stem}")
         for target in _result_paths(job):
-            key = os.path.normcase(str(target.resolve()))
-            if key in seen or target.exists() or target.is_symlink():
+            key = target.resolve()
+            if key in seen or (job.overwrite_stamp is None and (target.exists() or target.is_symlink())):
                 raise FileExistsError(f"结果已存在或与队列中另一项重名：{target}")
             seen.add(key)
+    if readers & seen:
+        raise ValueError(f"同一批次不能覆盖其他任务正在读取的文件：{next(iter(readers & seen))}")
 
 
 def _patch_fgm(solver, stage: Path) -> tuple[list[str], float, float]:
@@ -396,7 +464,9 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
              control: IterationControl | None = None) -> list[str]:
     settings = solver.settings
     original = fingerprint(job.case, hash_file=True)
-    initial_data = fingerprint(job.data) if job.data is not None else None
+    overwrite = job.overwrite_stamp is not None
+    previous_run = _check_overwrite(job) if overwrite else None
+    initial_data = fingerprint(job.data, hash_file=overwrite) if job.data is not None else None
     _read_case(solver, job, setup)
     solver.chdir(stage.as_posix())
 
@@ -447,7 +517,8 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
     requested = job.iterations
     if partial:
         token = stage.name.rsplit("-", 1)[-1]
-        job = replace(job, stem=f"{job.stem}-stopped{actual}-{token}")
+        job = replace(job, stem=f"{job.stem}-stopped{actual}-{token}", overwrite_stamp=None)
+        overwrite = False
         report(index, "running", f"停止迭代，正在保存 {actual} / {requested} 步的 Data 与选定输出。")
     target, _run_folder = _result_paths(job)
     if fingerprint(job.case) != {k:v for k,v in original.items() if k!="sha256"}:
@@ -458,17 +529,24 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
         settings.file.async_optimize.set_state(False)
     settings.file.write_data(file_name=staged_data.as_posix())
     verify_data(staged_data)
-    if _run_folder.exists() or _run_folder.is_symlink():
-        raise FileExistsError(f"运行期间归档目标被占用：{_run_folder}")
-    place_no_replace(staged_data, target)
+    if not overwrite:
+        if _run_folder.exists() or _run_folder.is_symlink():
+            raise FileExistsError(f"运行期间归档目标被占用：{_run_folder}")
+        place_no_replace(staged_data, target)
     warnings = [*monitor_warnings, *animation_warnings]
     try:
-        publish_run(job, target, stage, monitors, animations, warnings, input_case=original,
-                    input_data=initial_data, pdf=setup.pdf, iteration_count=actual,
-                    solver_info={"release":release,"dimension":setup.dimension,"precision":setup.precision,"mesh":"fixed",
-                                 "requested_iterations": requested,
-                                 "termination": "user_stopped" if partial else "completed"})
+        archive = publish_run(
+            job, target, stage, monitors, animations, warnings, input_case=original,
+            input_data=initial_data, pdf=setup.pdf, iteration_count=actual,
+            staged_data=staged_data if overwrite else None,
+            solver_info={"release":release,"dimension":setup.dimension,"precision":setup.precision,"mesh":"fixed",
+                         "requested_iterations": requested, "overwrote_data": overwrite,
+                         "termination": "user_stopped" if partial else "completed"})
+        if overwrite:
+            _replace_result(job, staged_data, archive, initial_data, previous_run)
     except (OSError, RuntimeError, ValueError) as exc:
+        if overwrite:
+            raise
         warnings.append(f"Data 已写出，但附加输出未完整归档：{exc}；临时目录：{stage}")
     if partial:
         raise _StoppedRun(target, actual, warnings)
@@ -581,7 +659,7 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                         case_out, data_out = job.case, job.data
                     else:
                         job.folder.mkdir(parents=True, exist_ok=True)
-                        if any(path.exists() or path.is_symlink() for path in _result_paths(job)):
+                        if job.overwrite_stamp is None and any(path.exists() or path.is_symlink() for path in _result_paths(job)):
                             raise FileExistsError(f"结果已存在：{job.folder / job.stem}")
                         stage = Path(mkdtemp(prefix=".fluent-batch-", dir=job.folder))
                         report(index, "running", f"读取 {job.case.name}")

@@ -19,7 +19,7 @@ from queue_paths import Route, portable_route, resolve, default_archive_roots
 from archive_dialog import (ArchiveSettings, config_path, load_settings, save_settings,
                             choose_archive_settings, initial_directory)
 from portable import available_cpus, discover_cases, find_fluent, open_folder, preferences_dir
-from run_outputs import MissingRunInput, RunOutputs, read_run_manifest
+from run_outputs import MissingRunInput, RunOutputs, file_stamp, read_run_manifest
 from postprocess_batch import PostOptions, post_completed, process_saved_case, result_directory
 from solver_batch import BatchJob, IterationControl, QueueSlot, plan_stem
 from windows_fluent_gui import WindowsFluentWindow, NativeWait
@@ -57,10 +57,11 @@ class CaseRow:
     saved_data: Path | None = None
     saved_stamp: list | None = None
     resume_stamp: list | None = None
+    overwrite_data: bool = False
 
     def refresh_route(self, output_root: Path | None = None) -> None:
         self.route = portable_route(
-            self.case, folder=self.folder or output_root,
+            self.case, folder=self.data.parent if self.overwrite_data and self.data else self.folder or output_root,
             **{field: getattr(self, field) for field in SETTINGS},
         )
 
@@ -101,9 +102,41 @@ def path_key(path: Path) -> str:
     return os.path.normcase(str(path.resolve()))
 
 
-def file_stamp(path: Path) -> list[str | int]:
-    stat = path.stat()
-    return [path_key(path), stat.st_size, stat.st_mtime_ns]
+def ask_resume(parent, count):
+    class ResumeDialog(simpledialog.Dialog):
+        def body(self, frame):
+            self.configure(background=BG)
+            frame.configure(background=BG, padx=10, pady=8)
+            self.overwrite = tk.BooleanVar(self, False)
+            ttk.Label(frame, text=f"已选 {count} 个案例，每个案例再迭代").grid(row=0, column=0, sticky="w")
+            self.steps = ttk.Entry(frame, width=11, justify="center")
+            self.steps.grid(row=0, column=1, padx=8)
+            ttk.Label(frame, text="步").grid(row=0, column=2)
+            ttk.Radiobutton(frame, variable=self.overwrite, value=False, text="另存新 Data（保留原文件）").grid(
+                row=1, column=0, columnspan=3, sticky="w", pady=(14, 6))
+            ttk.Radiobutton(frame, variable=self.overwrite, value=True, text="覆盖原 Data（仅 .dat.h5）").grid(
+                row=2, column=0, columnspan=3, sticky="w")
+            ttk.Label(frame, text="覆盖时沿用原路径。中途停止的部分结果始终另存。", foreground=MUTED).grid(
+                row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+            return self.steps
+
+        def buttonbox(self):
+            buttons = ttk.Frame(self, padding=8)
+            buttons.pack(fill="x")
+            ttk.Button(buttons, text="加入队列", command=self.ok, style="Primary.TButton").pack(side="right")
+            ttk.Button(buttons, text="取消", command=self.cancel).pack(side="right", padx=6)
+            self.bind("<Return>", self.ok)
+            self.bind("<Escape>", self.cancel)
+
+        def validate(self):
+            try:
+                self.result = positive_integer(self.steps.get().strip()), self.overwrite.get()
+            except ValueError as error:
+                messagebox.showwarning("新增步数有误", str(error), parent=self)
+                return False
+            return True
+
+    return ResumeDialog(parent, title="选中结果续算").result
 
 
 class CompletionLog:
@@ -185,7 +218,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v4.1.1 · 统一版")
+        root.title("Fluent 批处理与后处理 v4.2.0 · 统一版")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -274,7 +307,7 @@ class BatchWindow:
             if chosen:dest.set(chosen)
         ttk.Button(frame,text="选择程序",command=choose_exe).grid(row=0,column=2)
         ttk.Button(frame,text="选择目录",command=choose_dest).grid(row=1,column=2)
-        ttk.Label(frame,text="始终保存：独立 Data + run.json；不重写原 Case。").grid(row=2,column=0,columnspan=3,sticky="w",pady=7)
+        ttk.Label(frame,text="默认另存 Data 和 run.json。续算时可选覆盖原 Data，原 Case 保留。").grid(row=2,column=0,columnspan=3,sticky="w",pady=7)
         ttk.Checkbutton(frame,text="保存原生 Report File 监控",variable=monitors).grid(row=3,column=0,columnspan=3,sticky="w")
         ttk.Checkbutton(frame,text="保存 Case 已定义的动画帧",variable=animations).grid(row=5,column=0,columnspan=3,sticky="w")
         ttk.Checkbutton(frame,text="有 FFmpeg 时生成 MP4",variable=video).grid(row=9,column=0,columnspan=3,sticky="w")
@@ -659,7 +692,7 @@ class BatchWindow:
                 return
         self.rows.append(CaseRow(case, portable_route(case,folder=data.parent), data=data,pdf_table=pdf,post_only=True))
         self.render(len(self.rows)-1)
-        self.notice.set("已按结果清单配对原 Case 与 Data；无需再选择一份新 Case。")
+        self.notice.set("已配对原 Case 与 Data。可点「选中结果续算」或选择后处理模块。")
 
     def can_remove(self, row: CaseRow) -> bool:
         if not self.running or id(row) not in self.locked_rows:
@@ -754,9 +787,9 @@ class BatchWindow:
             return
         try:
             plan = self.resume_sources(selected)
-            steps = simpledialog.askinteger("选中结果续算", f"从 {len(plan)} 个保存结果分别再算多少步？\n将新增待跑行，原始解和当前任务保留。",minvalue=1,parent=self.root)
-            if steps:
-                self.add_resumes(plan,steps)
+            choice = ask_resume(self.root, len(plan))
+            if choice:
+                self.add_resumes(plan, *choice)
         except (ValueError,OSError) as exc:
             messagebox.showwarning("无法续算",str(exc),parent=self.root)
 
@@ -772,13 +805,19 @@ class BatchWindow:
             data = row.saved_data
             if not data and ready and (state=="已保存" or ready.post_only):
                 data = ready.data_out
-            if not data and row.post_only:
-                data = row.data or row.case.with_name(row.case.name[:-7]+".dat.h5")
-            if row.state in {"running","paused","queued","draft","error","stopped","unstarted"} or not data or not data.is_file():
-                raise ValueError(f"{row.case.name} 尚无已完成的结果，请选已保存行。")
+            if not data:
+                base = re.sub(r"\.cas(?:\.h5|\.gz)?$", "", row.case.name, flags=re.I)
+                data = row.data or row.case.with_name(base + ".dat.h5")
+            if (id(row) in self.active_cases or row.state in {"running","paused","queued","post_running"}
+                    or (id(row) in self.locked_rows and not row.saved_data and row.state not in {"post_saved","post_warning"})):
+                raise ValueError(f"{row.case.name} 正在排队、计算或后处理，请等本项结束。")
+            if row.state in {"error","stopped","partial_saved","unstarted"} or not data.is_file():
+                raise ValueError(f"{row.case.name} 未找到已完成的结果。可双击该行选择配套 Data，或读取 run.json。")
             stamp = [file_stamp(row.case),file_stamp(data)]
             if row.saved_stamp and stamp!=row.saved_stamp:
                 raise ValueError(f"保存后文件发生变化，请重新核对 {data}")
+            if not row.saved_data and row.resume_stamp and stamp != row.resume_stamp:
+                raise ValueError(f"续算起始文件已变化，请重新选取 {data}")
             for other in self.rows:
                 if other is row or other.post_only or path_key(other.case)!=key:
                     continue
@@ -789,20 +828,33 @@ class BatchWindow:
             sources.append((row,data,stamp))
         return sources
 
-    def add_resumes(self, plan, steps):
+    def add_resumes(self, plan, steps, overwrite=False):
         new = []
+        replacements = {}
         for row,data,stamp in plan:
             clone = replace(row, post_only=False, data=data, iterations=steps, saved_data=None,
-                            saved_stamp=None, resume_stamp=stamp, state="draft" if self.running else "",
+                            saved_stamp=None, resume_stamp=stamp, overwrite_data=overwrite,
+                            state="draft" if self.running else "",
                             message=f"续算起点 {data.name}，新增 {steps} 步")
             clone.refresh_route(self.output_root)
             item,state,reason = self.inspect_row(clone)
             if not item or state=="已保存" or item.post_only:
                 raise ValueError(reason or "这份解已有相同续算，请选择下一版 Data。")
-            new.append(clone)
+            if overwrite or not row.saved_data:
+                replacements[id(row)] = clone
+            else:
+                new.append(clone)
+        # Keep worker event indices stable. Imported rows must not also run as post-only jobs.
+        first = len(self.rows)
+        for i, row in enumerate(self.rows):
+            if id(row) in replacements:
+                self.rows[i] = replacements[id(row)]
+                self.locked_rows.discard(id(row))
+                first = min(first, i)
         self.rows.extend(new)
-        self.render(len(self.rows)-len(new))
-        self.notice.set(f"已加入 {len(new)} 个续算任务，每项新增 {steps} 步。"+("请点「追加到本轮」。" if self.running else "请点「开始批跑」。"))
+        self.render(first)
+        mode = "覆盖原 Data" if overwrite else "另存新 Data"
+        self.notice.set(f"已加入 {len(plan)} 个续算任务，每项新增 {steps} 步，{mode}。"+("请点「追加到本轮」。" if self.running else "请点「开始批跑」。"))
 
     def edit_batch(self) -> None:
         rows = self.editable_solve_rows()
@@ -947,6 +999,20 @@ class BatchWindow:
         report_mode = tk.StringVar(value=next(label for label, val in report_modes.items() if val is row.report_beside))
         ttk.Label(panel, text="监控文件").grid(row=12,column=0,sticky="w")
         ttk.Combobox(panel,textvariable=report_mode,values=tuple(report_modes),state="readonly").grid(row=12,column=1,sticky="ew")
+        save_mode = tk.StringVar(value="覆盖原 Data" if row.overwrite_data else "另存新 Data")
+        ttk.Label(panel, text="续算保存方式").grid(row=13, column=0, sticky="w", pady=4)
+        save_choice = ttk.Combobox(panel, textvariable=save_mode, values=("另存新 Data", "覆盖原 Data"))
+        save_choice.grid(row=13, column=1, sticky="ew", pady=4)
+
+        def update_save_mode(*_):
+            available = mode.get() == "稳态求解" and bool(values["data"].get().strip())
+            save_choice.configure(state="readonly" if available else "disabled")
+            if not available:
+                save_mode.set("另存新 Data")
+
+        mode.trace_add("write", update_save_mode)
+        values["data"].trace_add("write", update_save_mode)
+        update_save_mode()
 
         def save() -> None:
             cleaned = {field: value.get().strip() for field, value in values.items()}
@@ -958,11 +1024,24 @@ class BatchWindow:
             if row.resume_stamp and (not cleaned["data"] or path_key(Path(cleaned["data"]))!=row.resume_stamp[1][0]):
                 messagebox.showwarning("续算","续算行已绑定起始 Data。如需更换，请重新添加。",parent=window)
                 return
+            data = Path(cleaned["data"]).expanduser().absolute() if cleaned["data"] else None
+            overwrite = save_mode.get() == "覆盖原 Data" and mode.get() == "稳态求解"
+            stamp = row.resume_stamp
+            if overwrite:
+                try:
+                    if not data or not data.name.lower().endswith(".dat.h5") or not data.is_file():
+                        raise ValueError("覆盖需要选择已有的 .dat.h5 文件。旧格式请另存新 Data。")
+                    stamp = stamp or [file_stamp(row.case), file_stamp(data)]
+                except (OSError, ValueError) as error:
+                    messagebox.showwarning("无法覆盖", str(error), parent=window)
+                    return
             row.saved_data = row.saved_stamp = None
             row.iterations = iterations
             row.report_beside = report_modes[report_mode.get()]
             row.post_only = mode.get() == "仅后处理"
-            row.data = Path(cleaned["data"]) if cleaned["data"] else None
+            row.data = data
+            row.overwrite_data = overwrite
+            row.resume_stamp = stamp if not row.post_only else None
             row.folder = Path(cleaned["folder"]) if cleaned["folder"] else None
             row.pdf_table = Path(cleaned["pdf_table"]) if cleaned["pdf_table"] else None
             for field in SETTINGS:
@@ -974,9 +1053,9 @@ class BatchWindow:
             self.render(index)
 
         buttons = ttk.Frame(panel)
-        ttk.Label(panel, text="求解默认从头算。仅后处理默认读取 Case 旁的同名 Data。", style="Muted.TLabel").grid(
-            row=13, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        buttons.grid(row=14, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Label(panel, text="求解时选择配套 Data 即可续算。覆盖仅限 .dat.h5，忽略保存目录和附加标签。", style="Muted.TLabel").grid(
+            row=14, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        buttons.grid(row=15, column=0, columnspan=3, sticky="e", pady=(12, 0))
         ttk.Button(buttons, text="取消", command=window.destroy).pack(side="left", padx=(0, 6))
         ttk.Button(buttons, text="应用", style="Primary.TButton", command=save).pack(side="left")
         window.bind("<Escape>", lambda _event: window.destroy())
@@ -1001,7 +1080,7 @@ class BatchWindow:
             return
         row = self.rows[index]
         ready, _, _ = self.inspect_row(row)
-        base = ready.data_out.parent if ready and row.post_only else row.case.parent if row.post_only else row.route.folder
+        base = row.saved_data.parent if row.saved_data else ready.data_out.parent if ready else row.route.folder
         if ready and result_directory(ready.case_out, ready.data_out).is_dir():
             base = result_directory(ready.case_out, ready.data_out)
         if base is not None and base.is_dir():
@@ -1024,6 +1103,11 @@ class BatchWindow:
         self.render()
 
     def inspect_row(self, row: CaseRow) -> tuple[ReadyRow | None, str, str]:
+        if row.saved_data:
+            if not row.saved_data.is_file():
+                return None, "结果已移动", "找不到上次保存的 Data。"
+            saved = ReadyRow(row, row.iterations or 0, row.saved_data.name[:-7], row.case, row.saved_data, [])
+            return saved, "已保存", "可选中该行继续迭代。"
         if row.post_only:
             if not self.post_options.selected:
                 return None, "待确认", "仅后处理需要先勾选输出模块。"
@@ -1041,7 +1125,7 @@ class BatchWindow:
             return None, "待确认", "；".join(row.route.issues)
         try:
             iterations = row.iterations or positive_integer(self.default_iterations.get().strip())
-            folder = row.route.folder
+            folder = row.data.parent if row.overwrite_data and row.data else row.route.folder
             if folder is None or (folder.exists() and not folder.is_dir()):
                 return None, "待确认", "保存目录不可用。不存在的输出目录会在运行时创建。"
             if not row.case.is_file() or not row.case.name.lower().endswith((".cas", ".cas.h5", ".cas.gz")):
@@ -1050,6 +1134,9 @@ class BatchWindow:
                 return None, "待处理", "起始 Data 文件不存在或格式有误。"
             if row.resume_stamp and (not row.data or [file_stamp(row.case),file_stamp(row.data)]!=row.resume_stamp):
                 return None,"待核对","续算起始文件已变化，请重新选取结果。"
+            if row.overwrite_data and (not row.resume_stamp or not row.data.name.lower().endswith(".dat.h5")
+                                       or row.data.is_symlink() or row.data.stat().st_nlink != 1):
+                return None, "待核对", "仅可覆盖已选择的原始 .dat.h5 文件。旧格式或链接文件请另存新 Data。"
             if row.pdf_table:
                 verify_table(row.pdf_table,inspect_case(row.case).pressure)
             meta=inspect_case(row.case)
@@ -1067,11 +1154,15 @@ class BatchWindow:
                          file_stamp(row.pdf_table) if row.pdf_table else None]
             if report_options.monitors and report_options.reports_beside_case:
                 signature.append("reports-beside-case-v3")
+            if row.overwrite_data:
+                signature.append("overwrite")
+                ready = ReadyRow(row, iterations, row.data.name[:-7], case_out, row.data, signature)
+                return ready, "待跑", "完整续算后覆盖原 Data，原 Case 保留。"
             stem = plan_stem(folder, row.route.stem, iterations,
-                             completed=lambda p: self.completion_log.matches(case_out, p, signature))
+                             completed=None if row.resume_stamp else lambda p: self.completion_log.matches(case_out, p, signature))
             data_out = folder / f"{stem}.dat.h5"
             ready = ReadyRow(row, iterations, stem, case_out, data_out, signature)
-            if self.completion_log.matches(case_out, data_out, signature):
+            if not row.resume_stamp and self.completion_log.matches(case_out, data_out, signature):
                 if not post_completed(case_out, data_out, self.post_options):
                     ready.post_only = True
                     return ready, "待后处理", "Data 已保存，可配原 Case 直接生成所选输出。"
@@ -1129,7 +1220,9 @@ class BatchWindow:
             stem = row.saved_data.name[:-7] if row.saved_data else ready.stem if ready else row.route.stem
             if row.post_only and not ready:
                 stem = post_folder.name.removesuffix("-post")
-            folder = post_folder or row.route.folder
+            if row.overwrite_data and not row.saved_data:
+                stem = "【覆盖】" + stem
+            folder = row.saved_data.parent if row.saved_data else post_folder or row.route.folder
             shown_folder = str(folder) if folder else "待确认"
             self.tree.insert("", "end", iid=str(index), tags=tags, values=(
                 index + 1, row.case.name, row.route.model or "自动", row.route.pressure or "待核", "—" if row.post_only else row.iterations or self.default_iterations.get().strip(),
@@ -1176,7 +1269,7 @@ class BatchWindow:
             return
         row = self.rows[index]
         ready, _state, message = self.inspect_row(row)
-        folder = ready.data_out.parent if ready and row.post_only else row.case.parent if row.post_only else row.route.folder
+        folder = row.saved_data.parent if row.saved_data else ready.data_out.parent if ready else row.route.folder
         if folder is not None and folder.is_dir():
             self.result_button.state(["!disabled"])
         init = "从配套 Data 续算" if row.data else "从头初始化"
@@ -1187,7 +1280,8 @@ class BatchWindow:
             details = f"仅读取原 Case 和已有 Data\n读取  {source}\n导出至  {result_directory(source, ready.data_out if ready else None)}"
         else:
             destination = str(row.saved_data or (ready.data_out if ready else folder or "待确认"))
-            details = f"{init}\n保存至  {destination}"
+            action = "覆盖原 Data" if row.overwrite_data else "另存新 Data" if row.data and not row.saved_data else "保存至"
+            details = f"{init}\n{action}  {destination}"
             if row.data:
                 details += f"\n起始 Data  {row.data}"
             if ready and self.post_options.selected:
@@ -1196,13 +1290,38 @@ class BatchWindow:
         details += f"\n模型 {row.route.model or '自动'}  {row.route.pressure}  {info.warning}  PDF {row.pdf_table or info.reference or '—'}"
         self.details.set(details + (f"\n{row.message or message}" if row.message or message else ""))
 
+    def confirm_overwrites(self, rows, active=()) -> bool:
+        targets = [item.data_out for item in rows if item.row.overwrite_data]
+        writers = {path_key(p) for p in targets}
+        readers = set()
+        for item in (*active, *rows):
+            if item.row.overwrite_data:
+                writers.add(path_key(item.data_out))
+            elif item.post_only or item.row.data:
+                readers.add(path_key(item.data_out if item.post_only else item.row.data))
+        if writers & readers:
+            messagebox.showwarning("续算冲突", "其他任务也要读取这个 Data，请分批执行：\n" +
+                                   next(iter(writers & readers)), parent=self.root)
+            return False
+        if not targets:
+            return True
+        preview = "\n".join(map(str, targets[:8]))
+        if len(targets) > 8:
+            preview += f"\n……其余 {len(targets)-8} 个路径见队列。"
+        return messagebox.askyesno(
+            "确认覆盖原 Data",
+            f"以下 {len(targets)} 个原 Data 将在各自完成续算后被替换，旧解不再保留。\n\n{preview}\n\n"
+            "中途停止的部分结果会另存。确认覆盖吗？", parent=self.root, icon="warning", default="no")
+
     def append_to_active_batch(self) -> None:
         if self.max_sessions > 1 and self.parallel_errors:
             self.notice.set("已有案例失败，请等当前案例结束后再开始新一轮。")
             return
         # The serial worker holds a fixed list. Parallel workers only own their assigned row.
-        seen = {path_key(item.data_out) for item in (*self.ready, *self.next_wave)
-                if item.slot.status() != "removed"}
+        active = [item for item in (*self.ready, *self.next_wave)
+                  if item.slot.status() != "removed" and
+                  (id(item.row) in self.active_cases or item.row.state not in {"saved", "post_saved", "post_warning"})]
+        seen = {path_key(item.data_out) for item in active}
         new = []
         for index, row in enumerate(self.rows):
             if id(row) in self.locked_rows or row.saved_data:
@@ -1216,6 +1335,11 @@ class BatchWindow:
                 return
             new.append(item)
             seen.add(path_key(item.data_out))
+        if not self.confirm_overwrites(new, active):
+            return
+        if not self.running:
+            self.notice.set("上一轮已结束。续算任务已保留，请点「开始批跑」。")
+            return
         for item in new:
             self.locked_rows.add(id(item.row))
             item.row.state = "queued"
@@ -1266,7 +1390,7 @@ class BatchWindow:
             self.render()
             self.notice.set("队列里的结果都已保存。")
             return
-        if not self.confirm_run(ready_rows):
+        if not self.confirm_overwrites(ready_rows) or not self.confirm_run(ready_rows):
             return
         self.locked_rows = {id(row) for row in self.rows}
         self.next_wave = []
@@ -1307,7 +1431,11 @@ class BatchWindow:
             start = f"续算 {item.row.data.name}" if item.row.data else "初始化"
             if not item.row.data and item.row.route.model.casefold() == "fgm":
                 start += "、FGM Patch"
-            if item.stem != item.row.route.stem:
+            if item.row.overwrite_data:
+                start += "（覆盖原 Data）"
+            elif item.row.data:
+                start += "（另存新 Data）"
+            elif item.stem != item.row.route.stem:
                 start += "（另存版本，请单独读取新 Data）"
             preview.insert("end", f"{number}. {item.row.case.name}　{item.iterations} 步　{start}\n    Data：{item.data_out}\n\n")
         preview.configure(state="disabled")
@@ -1356,7 +1484,8 @@ class BatchWindow:
             return BatchJob(item.case_out, item.data_out, 0, item.data_out.parent, item.stem,
                             "", post_only=True, pdf_table=row.pdf_table, slot=slot)
         return BatchJob(row.case, row.data, item.iterations, item.data_out.parent, item.stem,
-                        row.model, pdf_table=row.pdf_table, outputs=self.report_options(row), slot=slot)
+                        row.model, pdf_table=row.pdf_table, outputs=self.report_options(row), slot=slot,
+                        overwrite_stamp=row.resume_stamp if row.overwrite_data else None)
 
     def verify_native(self, cortex_pid, host_pid, report):
         window = WindowsFluentWindow(cortex_pid, host_pid)
@@ -1519,6 +1648,8 @@ class BatchWindow:
                         item.row.state = "post_warning"
                     if status == "saved":
                         item.row.saved_data = item.data_out
+                        item.row.overwrite_data = False
+                        item.row.resume_stamp = None
                         try:
                             item.row.saved_stamp = [file_stamp(item.case_out),file_stamp(item.data_out)]
                             self.completion_log.record(item.case_out, item.data_out, item.signature)
