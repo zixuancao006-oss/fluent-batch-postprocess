@@ -12,7 +12,7 @@ DEFAULTS = dict(
     axis=True,
     sections=True,
     levels=[59, 83, 90, 95, 107, 125],
-    mode="render" if DEFAULT_EXE else "prepare",
+    mode="render" if DEFAULT_EXE else "native",
     fields=["T", "W", "Z"],
     exe=DEFAULT_EXE,
     experiment=False,
@@ -74,7 +74,7 @@ def batch(items, destination, options, log=print, stop=lambda: False):
             s["folder"] = folder.name
             if sec and options["mode"] != "none":
                 planes = ["X0", "Y0"] + [f"Z{row['z_mm']:g}" for row in sec]
-                expected = prepare(folder, planes, options["fields"])
+                expected = [] if options["mode"]=="native" else prepare(folder, planes, options["fields"])
                 if options["mode"] == "render":
                     try:
                         log(f"Tecplot 360 正在输出 {len(expected)} 张云图")
@@ -98,6 +98,9 @@ def batch(items, destination, options, log=print, stop=lambda: False):
             save(out / "sections.csv", sections)
     from paper_report import report
 
+    if rows:
+        from research import export
+        export(out, rows, sections, states, options, log)
     report(out, rows, states, options)
     log(
         f"已提取 {len(rows)} 组，失败 {sum(r['status'] == '失败' for r in states)} 组，跳过 {sum(r['status'] == '跳过' for r in states)} 组"
@@ -111,7 +114,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--mode", choices=["none", "prepare", "render"], default=DEFAULTS["mode"])
+    parser.add_argument("--mode", choices=["none", "prepare", "render", "native"], default=DEFAULTS["mode"])
     parser.add_argument("--tecplot", default=DEFAULT_EXE)
     args = parser.parse_args()
     batch(discover(args.root), args.output, dict(DEFAULTS, mode=args.mode, exe=args.tecplot))

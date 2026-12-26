@@ -158,7 +158,11 @@ def extract(mesh, cells, n, levels, zjet, angles, folder, make_dat, save):
     for key, poly in cut_mesh(mesh, n, planes):
         f = fields[poly[0]]
         if make_dat:
-            export_dat(folder / (key + ".dat"), key, poly, f)
+            if isinstance(make_dat, list):
+                from research import draw_plane
+                draw_plane(folder, key, poly, f, make_dat)
+            else:
+                export_dat(folder / (key + ".dat"), key, poly, f)
             ranges.append(
                 dict(
                     plane=key,

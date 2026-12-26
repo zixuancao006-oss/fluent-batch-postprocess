@@ -1,6 +1,5 @@
 """Screen heater monitors independently of successful file publication."""
 import re
-from pathlib import Path
 
 import numpy as np
 
@@ -9,7 +8,7 @@ COLUMNS = ("Iteration", "mass-t-out", "mdot-out", "mole-co-out", "mole-o2-out")
 
 def history(folder):
     candidates = []
-    for path in folder.glob("*.out"):
+    for path in ([folder] if folder.is_file() else folder.glob("*.out")):
         with path.open(encoding="utf-8-sig", errors="replace") as stream:
             header = [stream.readline() for _ in range(3)]
             names = re.findall('"([^"]+)"', header[-1])
@@ -73,6 +72,8 @@ def screen(folder, case=None, data=None, **limits):
             from paper_archive import saved_step
             with h5py.File(data) as f:
                 result["saved"] = saved_step(f)
+        if data and not folder.is_dir() and folder.name=="monitors" and not folder.parent.exists():
+            folder = data.with_name(f"{data.name[:-7]}_I{result['saved']:05d}.out")
         a = history(folder)
         result["series"] = a[-1000:].tolist()
         if data and result["saved"] != a[-1, 0]:

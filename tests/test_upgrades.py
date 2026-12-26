@@ -138,3 +138,52 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rp.launch(Mock(side_effect=RuntimeError("MPI 1717")),opts,lambda *a:None)
         self.assertIn("GB",rp.resources(self.root))
+
+    def test_research_export_and_tracer_binding(self):
+        from research import export
+        from paper_archive import save
+        from zipfile import ZipFile
+        import xml.etree.ElementTree as ET
+        folder=self.root/"case_01"
+        folder.mkdir()
+        src=dict(case_sha256="abc",data_sha256="def",step=30)
+        save(folder/"sources.csv",[src])
+        trace=self.root/"Trace"/"case_001"
+        trace.mkdir(parents=True)
+        (trace/"source.json").write_text(json.dumps(src))
+        save(trace/"sections.csv",[dict(step=30,core_share_pct=50,z_mm=80)])
+        rows=[dict(case="sample",folder="case_01",step=30,quality="需观察",beta_pct=2.5)]
+        export(self.root,rows,[],[],dict(trace_root=str(trace.parent)),print)
+        self.assertIn("sample",(self.root/"trace.csv").read_text(encoding="utf8"))
+        self.assertNotIn("/*CASES*/",(self.root/"compare.html").read_text(encoding="utf8"))
+        with ZipFile(self.root/"study.xlsx") as z:
+            self.assertIsNone(z.testzip())
+            ET.fromstring(z.read("xl/worksheets/sheet2.xml"))
+        from research import attach_trace
+        (trace/"source.json").write_text(json.dumps(dict(src,data_sha256="old")))
+        self.assertEqual(attach_trace(trace.parent,self.root,rows,lambda m:None),[])
+
+    def test_molar_co_integral(self):
+        import postprocess_fields as pf
+        from unittest.mock import patch
+        with h5py.File(self.case,"w"),h5py.File(self.data,"w"):
+            pass
+        field={"o2":np.array([.1]),"molef-o2":np.array([.1]),"molef-h2o":np.array([.1]),
+               "molef-co":np.array([.001])}
+        with patch.object(pf,"h5_faces",return_value=(1,1,None,None)), \
+                patch.object(pf,"face_values",side_effect=[np.array([.002]),np.array([1400.])]), \
+                patch.object(pf,"_native_outlet_fields",return_value=(field,np.array([0]),[])):
+            result=pf.read_outlet(None,self.case,self.data)
+        self.assertAlmostEqual(result.flow["CO_mg_s"],.002/31.9988*.001*28.01*1e6)
+        self.assertAlmostEqual(result.values["CO"]["wet"],1000)
+        self.assertAlmostEqual(result.values["CO"]["dry"],1000/.9)
+
+    def test_offline_legacy_monitor(self):
+        from unittest.mock import patch
+        with h5py.File(self.data,"w") as h:
+            h["settings/Data Variables"]=[b"(autosave/solution-points ((400 (unsteady? . #f))))"]
+        path=self.root/"x_I00400.out"
+        path.write_text('a\nb\n("Iteration" "mass-t-out" "mdot-out" "mole-co-out" "mole-o2-out")\n'+
+                        "".join(f"{i} 1500 -.002 .001 .06\n" for i in range(1,401)))
+        with patch.object(quality,"balance",return_value=(0,False,1500)):
+            self.assertEqual(quality.inspect_saved(self.case,self.data)["label"],"初筛通过")

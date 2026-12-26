@@ -44,14 +44,18 @@ summary{cursor:pointer;font-weight:bold}select{font:inherit;margin:4px 16px 4px 
 figure{margin:0;background:white;padding:14px}img{width:100%;display:block}figcaption{font-size:14px;font-weight:bold}
 @media print{main{padding:0}header{color:#123647;background:white}.scroll{overflow:visible}td,th{padding:3px;font-size:9px}figure{break-inside:avoid}}
 </style><main><header><small>柴油暖风机　 /　 指定分流　 /　 FGM</small><h1>压力、掺混与出口排放</h1>"""
-    html += f"提取 {len(rows)} 组　·　跳过 {sum(r['status'] == '跳过' for r in states)} 组　·　失败 {sum(r['status'] == '失败' for r in states)} 组　·　Tecplot 云图 {sum(int(r.get('png_count', 0)) for r in rows)} 张</header>"
+    html += f"提取 {len(rows)} 组　·　跳过 {sum(r['status'] == '跳过' for r in states)} 组　·　失败 {sum(r['status'] == '失败' for r in states)} 组　·　云图 {sum(int(r.get('png_count', 0)) for r in rows)} 张</header>"
     html += (
         "<nav>"
         + "　 ".join(
-            f'<a href="{quote(f.name)}">{txt(label)}</a>'
+            f'<a href="{quote(name)}">{txt(label)}</a>'
             for name, label in [
                 ("五组数据解读.html", "五组数据解读"),
                 ("verification.csv", "归档核对"),
+                ("compare.html", "自由对比与自动绘图"),
+                ("study.xlsx", "Excel 工作簿"),
+                ("trace.csv", "二次风联表"),
+                ("trace-review/index.html", "历史示踪复核"),
                 ("summary.csv", "完整汇总"),
                 ("pairs.csv", "成对对照"),
                 ("sections.csv", "全部截面"),
@@ -96,7 +100,7 @@ figure{margin:0;background:white;padding:14px}img{width:100%;display:block}figca
                 O2_wet_pct_mean="湿 O₂ / %",
             ),
         )
-        html += "<h2>03　保存步出口与传热</h2><p>排放指数用相邻单元混合物分子量估算。壁面热流取流体向外为正。玻璃统计取壳层外表面。</p>"
+        html += "<h2>03　保存步出口与传热</h2><p>积分 EI 来自 CO 出口面通量。估计 EI 使用相邻单元混合物分子量。壁面热流取流体向外为正。玻璃统计取壳层外表面。</p>"
         html += table(
             rows,
             dict(
@@ -106,6 +110,9 @@ figure{margin:0;background:white;padding:14px}img{width:100%;display:block}figca
                 CO_dry_ppmv="干 CO / ppmv",
                 O2_dry_pct="干 O₂ / %",
                 CO2_dry_pct="干 CO₂ / %",
+                CO_mg_s="CO / mg·s⁻¹",
+                EI_CO_g_kg="积分 EI / g·kg⁻¹",
+                quality="质量筛查",
                 EI_CO_est_g_kg="估计 EI / g·kg⁻¹",
                 wall_out_W="壁热流 / W",
                 glass_K="玻璃均温 / K",
@@ -154,9 +161,15 @@ figure{margin:0;background:white;padding:14px}img{width:100%;display:block}figca
                     minus_reference_CO_dry_ppmv="干 CO 差 / ppmv",
                 ),
             )
+    walls = [(r, out / r["folder"] / "glass.png") for r in rows if (out / r["folder"] / "glass.png").exists()]
+    if walls:
+        html += "<h2>玻璃外壁展开 · 同色标</h2><div class='grid'>"
+        for r, path in walls:
+            html += f'<div>{txt(r["case"])}<img loading="lazy" src="{path.relative_to(out).as_posix()}"></div>'
+        html += "</div>"
     images = [(r, p) for r in rows for p in sorted((out / r["folder"]).glob("*.png")) if "_" in p.stem]
     if images:
-        html += "<h2>05　Tecplot 360 同色标对比</h2><p>选择截面与变量。点击图片打开原图。横截面显示筒芯区域，截面统计限定 r ≤ 24 mm。Z 色标上限为 0.10，超限值见 field_range.csv。</p>"
+        html += "<h2>05　同色标对比</h2><p>选择截面与变量。点击图片打开原图。横截面显示筒芯区域，截面统计限定 r ≤ 24 mm。Z 色标上限为 0.10，超限值见 field_range.csv。</p>"
         labels = dict(T="静温 / K", W="轴向速度 / (m/s)", Z="混合分数", C="进展变量", Source="进展源项")
         for j, title in enumerate(("截面", "变量")):
             keys = dict.fromkeys(p.stem.split("_")[j] for _, p in images)

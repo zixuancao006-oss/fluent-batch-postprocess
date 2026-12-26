@@ -225,7 +225,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v4.5.0 · 统一版")
+        root.title("Fluent 批处理与后处理 v5.0.0 · 统一版")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")

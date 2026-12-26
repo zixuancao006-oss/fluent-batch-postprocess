@@ -1,0 +1,70 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工况对比 · Fluent</title>
+<style>
+*{box-sizing:border-box}body{font:15px/1.65 "Microsoft YaHei UI",sans-serif;color:#173749;margin:auto;background:#edf3f5}
+header{background:#15354a;color:#fff;padding:22px 4%}h1{margin:0;font-size:26px}header a{color:#9de8d7;float:right}
+main{max-width:1280px;margin:auto;padding:22px}section{border-radius:12px;background:white;padding:18px 24px;margin-bottom:18px;overflow:auto}
+label{display:inline-block;margin:3px 14px 8px 0}select,button{font:inherit;padding:7px 10px;border-radius:6px;background:#f4fafa;color:#064f52;border:1px solid #c4d9df;max-width:100%}
+button{cursor:pointer}p{color:#546b7a;font-size:14px}table{border-collapse:collapse;white-space:nowrap;width:100%;font-variant-numeric:tabular-nums}td,th{text-align:right;padding:9px;border-bottom:1px solid #dfebef}td:first-child,td:last-child,th:first-child,th:last-child{text-align:left}th{background:#edf5f5}svg{width:100%;min-width:610px}tr:hover{background:#f3faf9}
+</style><header><a href="index.html">返回汇总</a><h1>工况对比与变量核对</h1>暖风机 · FGM　 /　 自选基准与坐标轴</header>
+<main><section><label>基准 <select id="base"></select></label><label>横轴 <select id="x"></select></label><label>纵轴 <select id="y"></select></label><br>
+<label><input type="checkbox" id="only" checked> 仅绘制符合单因素条件且通过初筛的点</label><button id="download">导出 SVG</button>
+<p>采用实际流量与等效孔径。横轴以外核对燃油和空气流量（相对 0.1%）、压力（1 Pa）、孔数、孔位（0.3 mm）、孔径（1.5%）、实际分流（0.1 个百分点）、统计窗与入口类型。缺失值留空。单因素筛选不能代替网格、燃烧表和模型复核。</p>
+<div id="chart"></div><p id="note"></p></section>
+<section><table><thead><tr><th>工况 · 保存步</th><th id="hx"></th><th id="hy"></th><th>相对基准差值</th><th>相对变化 %</th><th>核对提示</th></tr></thead><tbody id="body"></tbody></table></section></main>
+<script>
+const rows=/*CASES*/;
+const $=id=>document.getElementById(id);
+const axes={beta_pct:"分流比 (%)",z_jet_mm:"孔位 (mm)",N:"孔数",diameter_mm:"等效孔径 (mm)",pressure_Pa:"压力 (Pa)",air_g_s:"空气 (g/s)",hole_area_mm2:"总孔面积 (mm²)"};
+const measures={CO_wet_ppmv_mean:"末窗湿 CO (ppmv)",CO_dry_ppmv:"末步干 CO (ppmv)",CO_mg_s:"CO 排放率 (mg/s)",EI_CO_g_kg:"CO 排放指数 (g/kg)",EI_CO_est_g_kg:"估计 CO 排放指数 (g/kg)",O2_dry_pct:"末步干 O₂ (%)",CO2_dry_pct:"末步干 CO₂ (%)",T_K_mean:"末窗温度 (K)",Tout_K:"末步温度 (K)",glass_P95_K:"玻璃 P95 (K)",glass_max_K:"玻璃最高温度 (K)",wall_out_W:"壁热流 (W)",sector_CV_Z_125:"125 mm 周向 CV",hole_CV:"孔间流量 CV",mass_err_pct:"质量偏差 (%)"};
+const fmt=v=>Number.isFinite(v)?Number(v.toPrecision(6)):"—";
+rows.forEach((r,i)=>$("base").add(new Option(r.case+" · "+r.step,i)));
+$("base").selectedIndex=Math.max(0,rows.findIndex(r=>r.N>0&&r.quality==="初筛通过"));
+for(let [id,obj] of [["x",axes],["y",measures]])for(let [k,v] of Object.entries(obj))$(id).add(new Option(v,k));
+function check(a,b,x){
+ let fail=[];
+ for(let k of ["pressure_Pa","fuel_g_s","air_g_s","beta_pct","N","diameter_mm","z_jet_mm","window"]){
+  if(k===x||x==="hole_area_mm2"&&["diameter_mm","N"].includes(k))continue;
+  if(!a.N&&!b.N&&["diameter_mm","z_jet_mm"].includes(k))continue;
+  let limit=({N:0,window:0,pressure_Pa:1,z_jet_mm:.3,beta_pct:.1,diameter_mm:.015*a[k]})[k]??.001*Math.abs(a[k]);
+  if(!Number.isFinite(a[k])||!Number.isFinite(b[k])||Math.abs(a[k]-b[k])>limit)fail.push(axes[k]||({fuel_g_s:"燃油",window:"统计窗"})[k]);
+ }
+ if(x==="hole_area_mm2"&&a.N!==b.N&&Math.abs(a.diameter_mm-b.diameter_mm)>.015*a.diameter_mm)fail.push("孔数和孔径同时改变");
+ if(a.geometry!==b.geometry)fail.push("入口类型");
+ if(a.quality!=="初筛通过")fail.push("基准待核");
+ if(b.quality!=="初筛通过")fail.push(b.quality);
+ return fail;
+}
+function plot(){
+ const x=$("x").value,y=$("y").value,base=rows[+$("base").value],points=[];
+ $("body").replaceChildren();$("hx").textContent=axes[x];$("hy").textContent=measures[y];
+ for(let r of rows){
+  let bad=check(base,r,x),ok=Number.isFinite(r[x])&&Number.isFinite(r[y]);
+  if(!ok)bad.push("缺数据");
+  const diff=ok&&Number.isFinite(base[y])?r[y]-base[y]:NaN;
+  let tr=$("body").insertRow();
+  for(let v of [(r===base?"★ ":"")+r.case+" · "+r.step,fmt(r[x]),fmt(r[y]),fmt(diff),fmt(base[y]?100*diff/base[y]:NaN),bad.join("、")||"条件相符"])tr.insertCell().textContent=v;
+  if(bad.length)tr.style.color="#a54524";
+  if(ok&&(!bad.length||!$("only").checked))points.push([r[x],r[y],r,bad.length]);
+ }
+ $("note").textContent="显示 "+points.length+" / "+rows.length+" 项。绿色为条件相符，橙色需复核，星号为基准。悬停查看案例。";
+ const canvas=$("chart");canvas.replaceChildren();
+ if(!points.length){canvas.textContent="没有符合筛选要求的有效数据，请核对表格或切换指标。";return}
+ const ns="http://www.w3.org/2000/svg",s=document.createElementNS(ns,"svg");s.setAttribute("viewBox","0 0 980 390");canvas.append(s);
+ function add(tag,props,text,parent=s){const v=document.createElementNS(ns,tag);for(const k in props)v.setAttribute(k,props[k]);if(text!=null)v.textContent=text;parent.append(v);return v}
+ function range(i){const a=points.map(p=>p[i]),l=Math.min(...a),h=Math.max(...a),pad=(h-l||Math.abs(l)||1)*.12;return [l-pad,h-l+2*pad]}
+ let [xl,xw]=range(0),[yl,yw]=range(1);
+ add("rect",{width:980,height:390,fill:"#fff"});add("text",{x:20,y:22},measures[y]);add("text",{x:500,y:385,"text-anchor":"middle"},axes[x]);
+ for(let i=0;i<=5;i++){
+  let Y=330-56*i,X=112+160*i;
+  add("line",{x1:112,y1:Y,x2:912,y2:Y,stroke:"#dee9ee"});add("text",{x:102,y:Y+5,"text-anchor":"end"},fmt(yl+yw*i/5));add("text",{x:X,y:354,"text-anchor":"middle"},fmt(xl+xw*i/5));
+ }
+ for(const [u,v,r,err] of points){
+  const p=add("circle",{cx:112+800*(u-xl)/xw,cy:330-280*(v-yl)/yw,r:r===base?8:6,fill:err?"#ca552b":"#00887c",stroke:r===base?"#122d46":"white","stroke-width":2});
+  add("title",{},r.case+" · "+fmt(u)+" / "+fmt(v),p);
+ }
+}
+for(let key of ["x","y","base","only"])$(key).onchange=plot;
+$("download").onclick=()=>{let s=document.querySelector("svg");if(!s)return;let a=document.createElement("a");a.href=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(s)],{type:"image/svg+xml"}));a.download=$("x").value+"-"+$("y").value+".svg";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)};
+plot();
+</script></html>

@@ -123,9 +123,8 @@ def uds_residual(v):
 
 def report(c, d, src, ref):
     with h5py.File(c) as h, h5py.File(d) as v, h5py.File(src) as orig:
-        require(
-            Path(get(v, "Case File").replace("\\", "/")).name.lower() == c.name.lower(), "示踪结果配对失败"
-        )
+        from case_info import verify_reference
+        verify_reference(c, d, Path(get(v, "Case File").replace("\\", "/")).name)
         t = h["meshes/1/faces/zoneTopology"]
         ids = dict(zip(t["name"][0].decode().split(";"), zip(t["minId"][:], t["maxId"][:])))
         phase = "results/1/phase-1/"
@@ -473,7 +472,7 @@ def run_one(r, folder, processors, fluent_path, log):
             shutil.copyfile(src, work / name)
             require(digest(src) == digest(work / name), "输入副本校验失败")
         require(stamp(case, data) == r["signature"], "复制过程中基场有变化")
-        r.update(pdf=str(pdf), pdf_sha256=digest(pdf))
+        r.update(pdf=str(pdf), pdf_sha256=digest(pdf), case_sha256=digest(case), data_sha256=digest(data))
         dump(work / "source.json", r)
         s = af.launch_fluent(
             fluent_path=install.executable,
@@ -626,6 +625,8 @@ def cli(args):
         rows, notes = analyze(
             old / "base.cas.h5", old / "base.dat.h5", old / "secondary_UDS.dat.h5", source, sub, **params
         )
+        source.update(case_sha256=digest(old / "base.cas.h5"), data_sha256=digest(old / "base.dat.h5"))
+        dump(sub / "source.json",source)
         report_html(new, [("case_001", rows, info, notes)])
         print(new / "index.html")
         return

@@ -145,7 +145,8 @@ def verify_reference(case, data, ref):
         return
     import csv
     from run_outputs import fingerprint
-    if case.parent == data.parent and case.name[:-7] == data.name[:-7]:
+    if case.parent == data.parent and (case.name[:-7] == data.name[:-7] or
+            (case.name.endswith("_UDS_MAIN.cas.h5") and re.fullmatch(re.escape(case.name[:-7])+r"_I\d+",data.name[:-7]))):
         for folder in list(case.parents)[:4]:
             ledger = folder / "文件核验.csv"
             if not ledger.is_file():

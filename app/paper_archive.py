@@ -123,7 +123,8 @@ def tables(case, c, job, s, info, warn):
         candidates = [
             source,
             case.parent / source.name,
-            case.parent.parent / "flamelet-pdf" / source.name,
+            *(folder / "flamelet-pdf" / source.name for folder in case.parents[:4]),
+            *(folder / source.name for folder in case.parents[1:3]),
             case.parent.parent.parent.parent / "py/fj/flamelet-pdf" / source.name,
         ]
         pdf_record = job.get("pdf_table") or {}
@@ -179,7 +180,13 @@ def monitor(archive, rp, s, info, folder, win):
         ):
             raise ValueError("监测定义待核 " + k)
     hits = {}
-    for path in (archive / "monitors").glob("*.out"):
+    paths = (archive / "monitors").glob("*.out")
+    if not archive.exists():
+        stem = archive.name.removesuffix("-run")
+        legacy = archive.with_name(f"{stem}_I{s['step']:05d}.out")
+        if legacy.is_file():
+            paths = [legacy]
+    for path in paths:
         with path.open(encoding="utf-8-sig", errors="replace") as f:
             cols = re.findall('"([^"]+)"', f.readlines(4096)[2])
         if set(names) <= set(cols):
@@ -240,7 +247,7 @@ def monitor(archive, rp, s, info, folder, win):
 
 def gas(case, data, s, info):
     roots = {data.with_name(data.name[:-7] + "-post"), case.with_name(case.name[:-7] + "-post")}
-    for f in sorted((p for root in roots for p in root.glob("run-*/outlet_values.csv")), reverse=True):
+    for f in sorted((p for root in roots for pattern in ("run-*/outlet_values.csv","run-*/outlet_comparison.csv") for p in root.glob(pattern)), reverse=True):
         status = f.with_name("batch-status.json")
         details = f.with_name("outlet_details.json")
         if not status.exists() or not details.exists():
@@ -253,7 +260,7 @@ def gas(case, data, s, info):
             or not meta.get("species_basis", "").startswith("outgoing molar flow")
             or abs(meta["flow"]["net_mass_flow_kg_s"] - s["net_out_kg_s"]) > 1e-10
             or any(
-                Path(st[0].replace("\\", "/")).name != p.name or st[1] != p.stat().st_size
+                Path(st[0].replace("\\", "/")).name != p.name or st[1:] != [p.stat().st_size, p.stat().st_mtime_ns]
                 for st, p in zip(sig["inputs"], (case, data), strict=True)
             )
         ):
@@ -262,6 +269,9 @@ def gas(case, data, s, info):
             rows = {r["quantity"]: r for r in csv.DictReader(h)}
         if abs(float(rows["Temperature"]["fluent_temperature"]) + 273.15 - s["Tout_K"]) > 1e-4:
             continue
+        if "CO_mg_s" in meta["flow"]:
+            s["CO_mg_s"] = float(meta["flow"]["CO_mg_s"])
+            s["EI_CO_g_kg"] = s["CO_mg_s"] / s["fuel_g_s"]
         info["outlet_report"] = str(f)
         info["outlet_sha256"] = digest(f)
         for k in ("CO", "O2", "CO2", "NO", "NO2", "NOx"):

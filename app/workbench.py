@@ -177,6 +177,7 @@ def index_project(root):
         rec=ledger.pop(name,{})
         step=data=air=beta=None
         flags=[]
+        tags={}
         meta=inspect_case(case)
         try:
             tags=parse_name(name)
@@ -205,7 +206,7 @@ def index_project(root):
                     flags.append("登记步不同")
         except Exception as exc:
             flags.append("待核 "+str(exc))
-        if ledger is not None and not rec and (root/"命名对照.csv").exists():
+        if not rec and (root/"命名对照.csv").exists():
             flags.append("表外")
         state="已有解" if data else "待核" if flags and "待核" in str(flags) else "未算"
         items.append((case,data,(name,state,step,rec.get("累计步"),air,beta,

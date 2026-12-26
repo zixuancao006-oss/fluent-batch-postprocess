@@ -94,25 +94,28 @@ def open_paper(app):
         ("experiment", "常压历史实验对照"),
     ]:
         ttk.Checkbutton(check, text=label, variable=toggles[k]).pack(side="left", padx=(0, 16))
-    tp = ttk.LabelFrame(area, text=" 云图　 ·　 Tecplot 360 ", padding=10)
+    tp = ttk.LabelFrame(area, text=" 云图与示踪数据 ", padding=10)
     tp.grid(row=2, column=0, sticky="ew")
     tp.columnconfigure(1, weight=1)
     actions = ttk.Frame(tp)
     actions.grid(row=0, column=0, columnspan=3, sticky="w")
     for k, label in [
-        ("render", "自动导出 PNG + 数据 + 宏"),
+        ("native", "直接出图（免 Tecplot）"),
+        ("render", "Tecplot 出图 + 宏"),
         ("prepare", "只生成数据与宏"),
         ("none", "只算指标"),
     ]:
         ttk.Radiobutton(actions, text=label, variable=mode, value=k).pack(side="left", padx=(0, 14))
     location(tp, 1, "tec360.exe", exe)
+    trace=tk.StringVar(win)
+    location(tp, 3, "示踪目录（可选）", trace)
     layers = ttk.Frame(tp)
     layers.grid(row=2, column=0, columnspan=3, sticky="w")
     for k, label in zip(fields, ["静温", "轴向速度", "混合分数", "进展变量", "进展源项"]):
         ttk.Checkbutton(layers, text=label, variable=fields[k]).pack(side="left", padx=(0, 14))
     ttk.Label(
         area,
-        text="每批新建独立目录。自动出图会调用本机 Tecplot 许可，缺少配套报告时保留空值。",
+        text="每批导出 Excel 和交互对比页。直接出图无需 Tecplot，缺少配套报告时留空。",
         style="Muted.TLabel",
     ).grid(row=3, column=0, sticky="w", pady=7)
     bar = ttk.Progressbar(area, mode="indeterminate")
@@ -187,7 +190,7 @@ def open_paper(app):
         try:
             conf = dict(
                 DEFAULTS,
-                mode=mode.get(),
+                mode=mode.get(),trace_root=trace.get().strip(),
                 exe=exe.get().strip().strip('"'),
                 window=int(window.get()),
                 levels=[float(v) for v in levels.get().replace("，", ",").split(",") if v.strip()],
@@ -237,7 +240,7 @@ def open_paper(app):
     bottom = ttk.Frame(area)
     bottom.grid(row=6, column=0, sticky="ew")
     ttk.Button(
-        bottom, text="方法说明", command=lambda: os.startfile(Path(__file__).with_name("论文后处理说明.html"))
+        bottom, text="方法说明", command=lambda: messagebox.showinfo("论文后处理", "选中主队列或扫描目录，指定保存路径后开始。每次生成独立报告。\n直接出图无需 Tecplot。可选示踪目录应包含配套的 source.json 和 sections.csv。\n打开 compare.html 选择基准和指标，study.xlsx 汇总各表。",parent=win)
     ).pack(side="left")
     show = ttk.Button(bottom, text="结果目录", command=lambda: os.startfile(last), state="disabled")
     show.pack(side="left", padx=8)

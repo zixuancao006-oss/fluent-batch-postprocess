@@ -193,6 +193,8 @@ def read_outlet(solver, case_path, data_path, name="outlet"):
                     notes.append(f"NO 由{no_source}取得，并按出口外流摩尔流量混合")
             if vector is not None and np.isfinite(vector).all():
                 flow_of_species = np.dot(molar_flux, vector)
+                if key == "CO" and _valid_fraction(vector):
+                    flow["CO_mg_s"] = float(flow_of_species * 28.01 * 1e6)
                 values[key]["wet"] = float(flow_of_species / total_wet * multiplier)
                 if has_dry:
                     values[key]["dry"] = float(flow_of_species / total_dry * multiplier)

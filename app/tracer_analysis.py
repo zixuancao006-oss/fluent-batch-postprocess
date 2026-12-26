@@ -74,6 +74,9 @@ def section(poly, fields, phi, source, z, distance, radius, core, gas):
         co_pos = forward * co
         row.update(
             net_CO_mg_s=m @ co * 1e6,
+            tracer_low_O2_high_CO_pct=(100*tagged[(ox < np.average(ox,weights=forward)) &
+                (co > np.average(co,weights=forward))].sum()/tagged.sum()
+                if tagged.sum()>0 and u.min()>=0 else None),
             core_wet_O2_mol_pct=100 * np.average(ox[center], weights=forward[center]),
             overlap_CO_pct=100 * np.minimum(tagged / tagged.sum(), co_pos / co_pos.sum()).sum()
             if co_pos.sum() > 0 and tagged.sum() > 0 and u.min() >= 0
@@ -187,6 +190,7 @@ def report_html(folder, groups):
         ("core_T_K", "中心温度 K"),
         ("net_CO_mg_s", "净 CO mg/s"),
         ("overlap_CO_pct", "CO 重叠 %"),
+        ("tracer_low_O2_high_CO_pct", "低氧高 CO 区二次风 %"),
     ]
     out = [
         """<!doctype html><meta charset="utf-8"><title>二次风示踪</title>
@@ -197,19 +201,21 @@ th{background:#edf6f5}img{width:100%}summary{cursor:pointer}strong{color:#a34911
 <p>标量表示二次风来源质量分数。正向质量流率按密度、正轴向速度和切片面积计算。中心份额的分母为全截面正向示踪通量。
 CV 为正向质量流率加权标准差除以均值。回流可导致重复穿越。归一图以包含燃油的入口完全混合值为 1。三角标记表示色标外仍可能有数据。</p>
 <p>仅在支持的 FGM 表和火焰面文件可用时重构 CO 与湿基氧。重叠度为正向示踪和 CO 通量各自归一化后逐单元取小求和。净对流量不能直接代表化学消耗。
-默认 Sc 和湍流 Sc 均为 0.70。燃烧基场需独立判断稳定性。</p>"""
+tracer_low_O2_high_CO_pct 为低于截面正向质量流量加权平均氧摩尔分数且超过平均 CO 质量分数区域的二次风正向通量占比。默认 Sc 和湍流 Sc 均为 0.70。燃烧基场需独立判断稳定性。</p>"""
     ]
 
     def show(v):
         return f"{v:.5g}" if v is not None else "—"
 
-    if len(groups) > 1:
+    if len(groups)>1 or (groups and len(groups[0][1])>1):
         out.append(
             "<h2>沿程比较</h2><p>以孔心为距离起点。不同孔位的同一相对距离具有不同的轴向坐标。图例编号对应下方的工况目录。</p>"
         )
         for k in range(0, len(groups), 8):
             name = f"transport_{k // 8 + 1}"
             compare(folder / name, groups[k : k + 8])
+            compare(folder / (name+"_z"), groups[k : k + 8], "z_mm")
+            out.append(f'<h3>全局轴向坐标</h3><img src="{name}_z.png" alt="轴向比较"><a href="{name}_z.pdf">下载轴向曲线 PDF</a><h3>孔后距离</h3>')
             out.append(f'<img src="{name}.png" alt="沿程比较"><a href="{name}.pdf">下载曲线 PDF</a>')
     for sub, rows, info, notes in groups:
         r = rows[0]
@@ -243,7 +249,7 @@ CV 为正向质量流率加权标准差除以均值。回流可导致重复穿�
     (folder / "index.html").write_text("\n".join(out), "utf8")
 
 
-def compare(path, groups):
+def compare(path, groups, coordinate="dz_mm"):
     keys = [
         ("core_tracer_mg_s", "Core tracer (mg/s)"),
         ("core_share_pct", "Core share (%)"),
@@ -252,18 +258,21 @@ def compare(path, groups):
     ]
     if any(row.get("net_CO_mg_s") is not None for _, rows, _, _ in groups for row in rows):
         keys += [("net_CO_mg_s", "Net CO convection (mg/s)"), ("overlap_CO_pct", "CO overlap (%)")]
+        if any(row.get("tracer_low_O2_high_CO_pct") is not None for _, rows, _, _ in groups for row in rows):
+            keys += [("tracer_low_O2_high_CO_pct","Tracer in low-O2 / high-CO region (%)"),
+                     ("core_wet_O2_mol_pct","Core wet O2 (mol %)")]
     fig = Figure(figsize=(11, 3.4 * len(keys) // 2 + 1.2))
     FigureCanvasAgg(fig)
     axs = fig.subplots(len(keys) // 2, 2).ravel()
     for n, (sub, rows, _, _) in enumerate(groups):
-        values = sorted(rows, key=lambda r: r["dz_mm"])
+        values = sorted(rows, key=lambda r: r[coordinate])
         first = values[0]
         label = (
             f"{sub}   {first['pressure_Pa'] / 1000:g} kPa  Z{first['z_hole_mm']:g}  {first['beta_pct']:g}%"
         )
         for ax, (key, _) in zip(axs, keys):
             ax.plot(
-                [r["dz_mm"] for r in values],
+                [r[coordinate] for r in values],
                 [r.get(key) for r in values],
                 label=label,
                 marker="os^DvPhX"[n],
@@ -271,7 +280,7 @@ def compare(path, groups):
                 lw=1.5,
             )
     for ax, (_, ylabel) in zip(axs, keys):
-        ax.set(xlabel="Distance from jet plane (mm)", ylabel=ylabel)
+        ax.set(xlabel="Distance from jet plane (mm)" if coordinate=="dz_mm" else "Axial position z (mm)", ylabel=ylabel)
         ax.grid(axis="y", alpha=0.24)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)

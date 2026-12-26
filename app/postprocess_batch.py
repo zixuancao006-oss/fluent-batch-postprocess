@@ -11,7 +11,7 @@ from postprocess_extra import LOG_MODULES
 
 
 MODULE_REVISIONS = {
-    "wall_csv": 2, "wall_plot": 2, "outlet_csv": 2, "outlet_plot": 2,
+    "wall_csv": 2, "wall_plot": 2, "outlet_csv": 3, "outlet_plot": 2,
     "comparison_plot": 2, "centerline_plot": 2,
 }
 

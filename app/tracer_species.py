@@ -75,7 +75,8 @@ def load_species(case, source):
     pdf = Path(source["pdf"])
     original = Path(name[1].replace("\\", "/"))
     local = pdf.with_name(original.name)
-    fla = local if local.is_file() else original
+    fla = next((p for p in [local, original, *(a/"flamelet-pdf"/original.name for a in pdf.parents[:3])]
+                if p.is_file()), original)
     origin = re.search(r'\(pdf/filename "([^"]+)"', text)
     if not origin or Path(origin[1].replace(chr(92), "/")).name.casefold() != pdf.name.casefold():
         raise ValueError("当前 PDF 名称与 Case 的原配表不同")

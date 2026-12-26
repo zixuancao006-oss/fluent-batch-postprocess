@@ -67,6 +67,8 @@ def wall(c, face, s, folder, experiment):
         glass_max_K=t.max(),
         glass_peak_z_mm=xyz[t.argmax(), 2] * 1000,
     )
+    from research import wall_map
+    wall_map(folder, xyz, t)
     px = wall_profiles(v[:, [1, 0, 2]], o, t).profile
     py = wall_profiles(v, o, t).profile
     z = py[:, 0]
@@ -163,11 +165,16 @@ def analyze(case, data, folder, options, log):
         rp = tables(case, c, job, s, info, warn)
         angles = []
         airnames = ["inlet_air"]
-        if "inlet_air2" in names:
+        import re
+        thread = c["settings/Thread Variables"][0].decode(errors="ignore")
+        cap = bool(re.search(r"\(39 \(\d+ wall inlet_air2 ", thread))
+        s["geometry"] = "封口" if cap else "分流" if "inlet_air2" in names else "无孔"
+        if "inlet_air2" in names and not cap:
             airnames.append("inlet_air2")
             angles = holes(c, face, folder, s)
         else:
             s.update(N=0, hole_area_mm2=0)
+        s["diameter_mm"] = (4*s["hole_area_mm2"]/(np.pi*s["N"]))**.5 if s["N"] else None
         air = [-face(k, "FLUX").sum() for k in airnames]
         fuel = -face("inlet_fuel", "FLUX").sum()
         if min(*air, fuel) <= 0:
@@ -188,7 +195,7 @@ def analyze(case, data, folder, options, log):
         heat = [dict(zone=k, id=i, out_W=-face(k, "HEAT_FLUX", i).sum()) for k, i in boundaries]
         save(folder / "heat.csv", heat)
         s.update(
-            wall_out_W=sum(r["out_W"] for r in heat if r["zone"].startswith("wall_")),
+            wall_out_W=sum(r["out_W"] for r in heat if r["zone"].startswith("wall_") or (cap and r["zone"]=="inlet_air2")),
             net_W=sum(r["out_W"] for r in heat),
         )
         s["net_pct_LHV"] = 100 * abs(s["net_W"]) / (fuel * 42.69e6)
@@ -229,6 +236,17 @@ def analyze(case, data, folder, options, log):
             warn.append("CO 峰峰值超过均值 10%")
         if s["mass_err_pct"] > 0.1 or s["net_pct_LHV"] > 1 or s["back_faces"]:
             warn.append("复核守恒或出口回流")
+        if s["Tout_K"] < 350:
+            warn.append("出口低温复核")
+        if s["mass_err_pct"] > .1 or s["net_pct_LHV"] > 1 or s["back_faces"] or s["Tout_K"] < 350:
+            s["quality"] = "异常复核"
+        elif "CO_drift_pct" not in s:
+            s["quality"] = "监控不足"
+        elif (abs(s["CO_drift_pct"]) > 1 or s["CO_wet_ppmv_pp"] > .1*s["CO_wet_ppmv_mean"]
+              or abs(s.get("T_K_delta",0))>1):
+            s["quality"] = "需观察"
+        else:
+            s["quality"] = "初筛通过"
         residuals = []
         for k, g in d.get("results/residuals/phase-1", {}).items():
             vals = g["data"][:]
@@ -254,7 +272,7 @@ def analyze(case, data, folder, options, log):
                     s.get("z_jet_mm"),
                     angles,
                     folder,
-                    options["mode"] != "none",
+                    options["fields"] if options["mode"]=="native" else options["mode"] != "none",
                     save,
                 )
                 or []
