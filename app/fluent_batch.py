@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import workbench
 import hashlib
 import json
 import os
@@ -60,6 +61,7 @@ class CaseRow:
     resume_stamp: list | None = None
     overwrite_data: bool = False
     quality: dict | None = None
+    checkpoint: dict | None = None
 
     def refresh_route(self, output_root: Path | None = None) -> None:
         self.route = portable_route(
@@ -207,6 +209,7 @@ class BatchWindow:
         self.fluent_path = None
         self.output_root = None
         self.preferences = preferences_dir() / "preferences.json"
+        self.checkpoint_every = 0
         self.read_preferences()
         self.archive_config = config_path(Path(__file__).resolve().parent, self.preferences.parent)
         try:
@@ -220,7 +223,7 @@ class BatchWindow:
         self.notice = tk.StringVar(value="请选择要运行的 Case 文件。")
         self.details = tk.StringVar(value="选中一行可查看完整保存路径。")
 
-        root.title("Fluent 批处理与后处理 v4.3.0 · 统一版")
+        root.title("Fluent 批处理与后处理 v4.4.0 · 统一版")
         width = max(880, min(1200, root.winfo_screenwidth() - 72))
         height = max(560, min(724, root.winfo_screenheight() - 104))
         root.geometry(f"{width}x{height}")
@@ -228,6 +231,7 @@ class BatchWindow:
         root.configure(background=BG)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.build_ui()
+        workbench.configure(self)
         self.default_iterations.trace_add("write", self.default_changed)
         root.after(120, self.handle_events)
 
@@ -248,6 +252,7 @@ class BatchWindow:
                 count = obj.get("max_sessions", 1)
                 if type(count) is int and count > 0:
                     self.max_sessions = count
+            self.checkpoint_every = max(0,int(obj.get("checkpoint_every",0)))
             visible = obj.get("show_fluent_gui")
             if type(visible) is bool:
                 self.show_fluent_gui = visible
@@ -260,6 +265,7 @@ class BatchWindow:
             self.preferences.parent.mkdir(parents=True,exist_ok=True)
             with NamedTemporaryFile("w",encoding="utf-8",dir=self.preferences.parent,delete=False) as handle:
                 json.dump({"fluent_path":str(self.fluent_path) if self.fluent_path else "",
+                           "checkpoint_every":self.checkpoint_every,
                            "output_root":str(self.output_root) if self.output_root else "",
                            "outputs":asdict(self.output_options),
                            "processors":self.default_processors,
@@ -863,7 +869,7 @@ class BatchWindow:
         replacements = {}
         for row,data,stamp in plan:
             clone = replace(row, post_only=False, data=data, iterations=steps, saved_data=None,
-                            saved_stamp=None, quality=None, resume_stamp=stamp, overwrite_data=overwrite,
+                            saved_stamp=None, quality=None, checkpoint=None, resume_stamp=stamp, overwrite_data=overwrite,
                             state="draft" if self.running else "",
                             message=f"续算起点 {data.name}，新增 {steps} 步")
             clone.refresh_route(self.output_root)
@@ -1065,7 +1071,7 @@ class BatchWindow:
                 except (OSError, ValueError) as error:
                     messagebox.showwarning("无法覆盖", str(error), parent=window)
                     return
-            row.saved_data = row.saved_stamp = row.quality = None
+            row.saved_data = row.saved_stamp = row.quality = row.checkpoint = None
             row.iterations = iterations
             row.report_beside = report_modes[report_mode.get()]
             row.post_only = mode.get() == "仅后处理"
@@ -1212,6 +1218,7 @@ class BatchWindow:
         return f"{match[1]} / {match[2]}" if match else "运行中"
 
     def render(self, select: int | None = None) -> None:
+        workbench.snapshot(self)
         if select is None:
             select = self.selected_index()
         keep = self.tree.selection() if len(self.tree.selection())>1 and str(select) in self.tree.selection() else ()
@@ -1324,6 +1331,8 @@ class BatchWindow:
                 details += f"\n后处理  {result_directory(ready.case_out, ready.data_out)}"
         info = inspect_case(row.case)
         details += f"\n模型 {row.route.model or '自动'}  {row.route.pressure}  {info.warning}  PDF {row.pdf_table or info.reference or '—'}"
+        if row.checkpoint:
+            details += f"\n检查点 {row.checkpoint['path']} · 剩余 {row.checkpoint['left']} 步"
         if row.quality:
             details += "\n" + quality_summary(row.quality)
         self.details.set(details + (f"\n{row.message or message}" if row.message or message else ""))
@@ -1523,6 +1532,7 @@ class BatchWindow:
                             "", post_only=True, pdf_table=row.pdf_table, slot=slot)
         return BatchJob(row.case, row.data, item.iterations, item.data_out.parent, item.stem,
                         row.model, pdf_table=row.pdf_table, outputs=self.report_options(row), slot=slot,
+                        checkpoint_every=self.checkpoint_every,
                         overwrite_stamp=row.resume_stamp if row.overwrite_data else None)
 
     def verify_native(self, cortex_pid, host_pid, report):
@@ -1661,8 +1671,16 @@ class BatchWindow:
                         self.notice.set(row.case.name + " · " + quality_summary(result))
                         self.render()
                     continue
+                if status == "checkpoint":
+                    self.ready[index].row.checkpoint = json.loads(message)
+                    workbench.snapshot(self)
+                    continue
                 if status == "quality":
-                    self.ready[index].row.quality = message
+                    message = json.loads(message)
+                    row = self.ready[index].row
+                    if row.quality and "residual" in row.quality and "residual" not in message:
+                        message["residual"] = row.quality["residual"]
+                    row.quality = message
                     self.render()
                     continue
                 if status=="native_wait":
@@ -1696,6 +1714,7 @@ class BatchWindow:
                     if status == "artifact_warning":
                         item.row.state = "post_warning"
                     if status == "saved":
+                        item.row.checkpoint = None
                         item.row.saved_data = item.data_out
                         item.row.overwrite_data = False
                         item.row.resume_stamp = None
@@ -1738,6 +1757,7 @@ class BatchWindow:
         if self.running or self.tracing:
             messagebox.showinfo("批跑中", "请等当前批次结束后再关闭窗口。", parent=self.root)
             return
+        workbench.snapshot(self)
         self.root.destroy()
 
 

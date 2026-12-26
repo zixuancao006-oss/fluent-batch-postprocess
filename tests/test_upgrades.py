@@ -1,4 +1,5 @@
 import csv
+import json
 import sys
 import tempfile
 import unittest
@@ -54,3 +55,48 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(quality.screen(self.root)["label"],"监控不足")
         with self.assertRaises(ValueError):
             quality.metrics(a[:399])
+
+    def test_heater_name(self):
+        from workbench import parse_name
+        x=parse_name("P060_M213_Z083_8D4p24_B00p1")
+        self.assertEqual((x["air"],x["diameter"],x["beta"]),(2.13,4.24,.1))
+        self.assertEqual(parse_name("P060_M213_Z059_4D6_B00_CAP")["mode"],"封口")
+        self.assertEqual(parse_name("P101p325_M270_NH_B00")["p"],101.325)
+
+    def test_checkpoint_rotation_and_restore(self):
+        import solver_batch as sb
+        from test_data_only import FakeFluent
+        import workbench as w
+        import fluent_batch as g
+        from unittest.mock import patch
+        stage=self.root/"stage"
+        stage.mkdir()
+        job=sb.BatchJob(self.case,None,22,self.root,"result","",checkpoint_every=5)
+        events=[]
+        sb._run_one(FakeFluent(False),job,sb.CaseSetup(3,"double",False,None),stage,
+                    lambda i,s,m:events.append((s,m)),0,control=sb.IterationControl())
+        cp=[json.loads(m) for s,m in events if s=="checkpoint"]
+        self.assertEqual([p["left"] for p in cp],[17,12,7,2])
+        self.assertEqual(sum(Path(p["path"]).is_file() for p in cp),2)
+        root=g.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with patch.object(g,"preferences_dir",return_value=self.root):
+            app=g.BatchWindow(root,g.CompletionLog(self.root/"log"))
+        app.add_to_queue([self.case],post_only=False)
+        row=app.rows[0]
+        row.checkpoint=cp[-1]
+        row.overwrite_data=True
+        w.snapshot(app)
+        app.rows=[]
+        with patch.object(w.filedialog,"askopenfilename",return_value=str(app.snapshot)):
+            w.restore(app)
+        restored=app.rows[0]
+        self.assertEqual(restored.iterations,2)
+        self.assertFalse(restored.overwrite_data)
+        self.assertEqual(restored.data,Path(cp[-1]["path"]))
+        restored.data.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            w.from_point(row)
+        for cb in root.tk.splitlist(root.tk.call("after","info")):
+            root.after_cancel(cb)

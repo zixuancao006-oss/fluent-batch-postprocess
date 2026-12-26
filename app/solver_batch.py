@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory, mkdtemp
 from threading import Condition, Lock
-from time import sleep
+from time import sleep, monotonic
 from typing import Callable
 
 from portable import available_cpus, find_fluent
@@ -55,6 +55,7 @@ class BatchJob:
     outputs: RunOutputs = RunOutputs()
     slot: QueueSlot | None = None
     overwrite_stamp: list | None = None
+    checkpoint_every: int = 0
 
 
 @dataclass(frozen=True)
@@ -153,7 +154,7 @@ def _controlled_iterations(solver, requested: int, control: IterationControl, re
                 raise RuntimeError(f"Fluent 迭代计数异常：实测 {verified}，本阶段应为 {actual + steps}。"
                                    "为避免发布未经确认的结果，队列已停止。")
             actual = verified
-            if observe and (actual % 50 == 0 or actual == requested):
+            if observe:
                 observe(actual, base)
             report(index, "progress", f"已完成 {actual} / {requested} 步{suffix}")
         return actual
@@ -461,6 +462,28 @@ def _read_case(solver, job: BatchJob, setup: CaseSetup) -> None:
     settings.file.read_case(**read_args)
 
 
+def _write_cff(settings, path):
+    settings.file.cff_files.set_state(True)
+    if settings.file.async_optimize.is_active():
+        settings.file.async_optimize.set_state(False)
+    settings.file.write_data(file_name=path.as_posix())
+    verify_data(path)
+
+
+def _checkpoint(job, settings, stage, count, base, points):
+    folder = job.folder / ".fluent-checkpoints" / stage.name
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{job.stem}-{base+count}.dat.h5"
+    tmp = stage / ("checkpoint-" + str(count) + ".dat.h5")
+    _write_cff(settings, tmp)
+    place_no_replace(tmp, path)
+    points.append(path)
+    if len(points)>2:
+        points.pop(0).unlink(missing_ok=True)
+    return dict(path=str(path),stamp=[file_stamp(job.case),file_stamp(path)],
+                step=base+count,left=job.iterations-count)
+
+
 def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index: int,
              release: str | None = None, *, visible_gui: bool = False,
              control: IterationControl | None = None) -> list[str]:
@@ -505,10 +528,26 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
                 settings.solution.run_calculation.iterate(iter_count=job.iterations)
             else:
                 from quality import screen
+                from postprocess_extra import residual_rows
+                started = monotonic()
+                points = []
                 def observe(count, base):
+                    if job.checkpoint_every and count < job.iterations and count % job.checkpoint_every == 0:
+                        cp = _checkpoint(job, settings, stage, count, base, points)
+                        report(index, "checkpoint", json.dumps(cp))
+                    if count % 50 and count != job.iterations:
+                        return
                     result = screen(stage)
+                    rate = count / max(.001,monotonic()-started)
+                    result["speed"] = f"累计 {base+count} 步 · {rate:.2f} 步/秒 · 预计剩余 {(job.iterations-count)/rate/60:.1f} 分钟"
+                    try:
+                        columns, rows = residual_rows(transcript)
+                        result["residual"] = {"残差 "+name:[(r[0],r[i]) for r in rows[-1000:]]
+                                              for i,name in enumerate(columns) if i}
+                    except (ValueError, OSError):
+                        pass
                     result.update(start=base, current=base+count)
-                    report(index, "quality", result)
+                    report(index, "quality", json.dumps(result))
                 actual = _controlled_iterations(solver, job.iterations, control, report, index,
                                                 read_iteration=_iteration_reader(solver), suffix=suffix, observe=observe)
         finally:
@@ -531,11 +570,7 @@ def _run_one(solver, job: BatchJob, setup: CaseSetup, stage: Path, report, index
     if fingerprint(job.case) != {k:v for k,v in original.items() if k!="sha256"}:
         raise RuntimeError("原 Case 在计算期间被改动；为避免错配，结果未发布。")
     staged_data = stage / target.name
-    settings.file.cff_files.set_state(True)
-    if settings.file.async_optimize.is_active():
-        settings.file.async_optimize.set_state(False)
-    settings.file.write_data(file_name=staged_data.as_posix())
-    verify_data(staged_data)
+    _write_cff(settings, staged_data)
     if not overwrite:
         if _run_folder.exists() or _run_folder.is_symlink():
             raise FileExistsError(f"运行期间归档目标被占用：{_run_folder}")
@@ -675,7 +710,7 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                         case_out, data_out = job.case, _result_paths(job)[0]
                         if control is not None:
                             from quality import screen
-                            report(index, "quality", screen(stage, job.case, data_out))
+                            report(index, "quality", json.dumps(screen(stage, job.case, data_out)))
                         report(index, "saved", str(data_out))
                         if issues:
                             report(index, "artifact_warning", "；".join(issues))
@@ -686,6 +721,10 @@ def run_batch(jobs: list[BatchJob], report: Report, *, processors: int = 1,
                         message = f"已停止并保存 {stopped.actual} / {job.iterations} 步：{stopped.data}"
                         if stopped.warnings:
                             message += "；" + "；".join(stopped.warnings)
+                        if control is not None:
+                            report(index, "checkpoint", json.dumps(dict(path=str(stopped.data),
+                                stamp=[file_stamp(job.case),file_stamp(stopped.data)],
+                                left=job.iterations-stopped.actual)))
                         report(index, "partial_saved", message)
                     if stage is not None:
                         try:
